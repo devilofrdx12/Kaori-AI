@@ -25,7 +25,7 @@ export const THINKING_CAP_OPTIONS: {
   { id: "xhigh", label: "XHigh", description: "Maximum thinking depth for hard problems" },
 ];
 
-export const DEFAULT_THINKING_CAP: ThinkingCap = "high";
+export const DEFAULT_THINKING_CAP: ThinkingCap = "low";
 
 export function getThinkingCapSelectedTextClass(cap: ThinkingCap): string {
   if (cap === "xhigh") return "thinking-cap-xhigh-text font-semibold";
@@ -97,7 +97,7 @@ export const MODEL_OPTIONS: ModelOption[] = [
     supportsVision: true,
     supportsThinking: true,
     thinkingCaps: ["minimal", "low", "medium", "high", "xhigh"],
-    defaultThinkingCap: "high",
+    defaultThinkingCap: "low",
   },
   {
     id: "gemini-flash-lite-latest",

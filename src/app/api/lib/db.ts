@@ -5,6 +5,7 @@ import {
 } from "@tursodatabase/serverless/compat";
 import fs from "fs/promises";
 import path from "path";
+import { randomUUID } from "crypto";
 import { decryptContent, encryptContent } from "./crypto";
 
 let _db: Client | null = null;
@@ -197,12 +198,42 @@ export async function deleteUserAccount(userId: string) {
       { sql: "DELETE FROM study_sessions WHERE user_id = ?", args: [userId] },
       { sql: "DELETE FROM rate_limits WHERE user_id = ?", args: [userId] },
       { sql: "DELETE FROM quartzwall_events WHERE user_id = ?", args: [userId] },
+      { sql: "DELETE FROM usage_events WHERE user_id = ?", args: [userId] },
       { sql: "DELETE FROM tasks WHERE user_id = ?", args: [userId] },
       { sql: "DELETE FROM snippets WHERE user_id = ?", args: [userId] },
       { sql: "DELETE FROM documents WHERE user_id = ?", args: [userId] },
       { sql: "DELETE FROM users WHERE id = ?", args: [userId] },
     ],
     "write"
+  );
+}
+
+export async function recordUsageEvent(event: {
+  userId: string;
+  conversationId?: string | null;
+  kind: "chat" | "tts";
+  provider: string;
+  model: string;
+  inputChars?: number;
+  outputChars?: number;
+  reasoningChars?: number;
+  toolRounds?: number;
+  providerCalls?: number;
+  estimatedCostUsd?: number;
+  metadata?: Record<string, unknown>;
+}) {
+  await run(
+    `INSERT INTO usage_events (
+      id, user_id, conversation_id, kind, provider, model, input_chars,
+      output_chars, reasoning_chars, tool_rounds, provider_calls,
+      estimated_cost_usd, metadata_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      randomUUID(), event.userId, event.conversationId || null, event.kind,
+      event.provider, event.model, event.inputChars || 0, event.outputChars || 0,
+      event.reasoningChars || 0, event.toolRounds || 0, event.providerCalls || 1,
+      event.estimatedCostUsd || 0, JSON.stringify(event.metadata || {}),
+    ]
   );
 }
 

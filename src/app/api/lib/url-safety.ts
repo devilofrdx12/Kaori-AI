@@ -178,6 +178,31 @@ export type ValidatedUrl = {
   readonly resolvedAddress: string;
 };
 
+export function normalizeHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+export function isProhibitedHostOrIp(rawHostname: string): boolean {
+  const normalized = normalizeHostname(rawHostname);
+  if (!normalized) return true;
+
+  if (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "metadata.google.internal" ||
+    normalized === "metadata.goog" ||
+    normalized.endsWith(".internal") ||
+    normalized.endsWith(".local") ||
+    normalized === "0.0.0.0" ||
+    normalized === "::" ||
+    normalized === "::1"
+  ) {
+    return true;
+  }
+
+  return net.isIP(normalized) ? isPrivateIp(normalized) : false;
+}
+
 export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl> {
   if (typeof rawUrl !== "string" || rawUrl.length > 2048) {
     throw new Error("Invalid URL");
@@ -198,8 +223,7 @@ export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl
     throw new Error("URL credentials are not allowed");
   }
 
-  const hostname = parsed.hostname.toLowerCase();
-  const normalizedHostname = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const normalizedHostname = normalizeHostname(parsed.hostname);
 
   if (!normalizedHostname) {
     throw new Error("Invalid URL");
@@ -209,17 +233,7 @@ export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl
     throw new Error("Hostname is not allowed by configured allowlist");
   }
 
-  if (
-    normalizedHostname === "localhost" ||
-    normalizedHostname.endsWith(".localhost") ||
-    normalizedHostname === "metadata.google.internal" ||
-    normalizedHostname === "metadata.goog" ||
-    normalizedHostname.endsWith(".internal") ||
-    normalizedHostname.endsWith(".local") ||
-    normalizedHostname === "0.0.0.0" ||
-    normalizedHostname === "::" ||
-    normalizedHostname === "::1"
-  ) {
+  if (isProhibitedHostOrIp(normalizedHostname)) {
     throw new Error("Fetching internal networks is prohibited");
   }
 
@@ -229,9 +243,6 @@ export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl
 
   // IP-literal URL: validate directly, no DNS resolution needed.
   if (net.isIP(normalizedHostname)) {
-    if (isPrivateIp(normalizedHostname)) {
-      throw new Error("Fetching internal networks is prohibited");
-    }
     return Object.freeze({
       href: parsed.href,
       hostname: normalizedHostname,

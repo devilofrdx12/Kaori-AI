@@ -31,7 +31,7 @@ const MODEL_THINKING_CAPS: Record<string, readonly ThinkingCap[]> = {
 };
 
 const DEFAULT_THINKING_CAPS: Record<string, ThinkingCap> = {
-  "gemini-4-hydrogen": "high",
+  "gemini-4-hydrogen": "low",
 };
 
 export class InputValidationError extends Error {

@@ -98,6 +98,9 @@ export default function ActiveChatArea({
   onAvatarStateChange,
   pendingPrompt,
   clearPendingPrompt,
+  playingMessageId = null,
+  loadingMessageId = null,
+  onToggleSpeak,
 }: {
   activeChat: ChatThread;
   model: string;
@@ -108,6 +111,9 @@ export default function ActiveChatArea({
   onAvatarStateChange: (emotion: any, speaking: boolean) => void;
   pendingPrompt: { text: string; files?: File[] | null; imageDetail?: ImageDetail; featureMode?: ChatFeatureMode; thinkingCap?: ThinkingCap; messageId?: string } | null;
   clearPendingPrompt: () => void;
+  playingMessageId?: string | null;
+  loadingMessageId?: string | null;
+  onToggleSpeak?: (id: string, text: string) => void;
 }) {
   const [typing, setTyping] = useState(false);
   const [streamingText, setStreamingText] = useState("");
@@ -551,6 +557,9 @@ export default function ActiveChatArea({
         onDismissCouncil={() => setCouncilStatus(null)}
         onStop={handleStop}
         bottomRef={bottomRef}
+        playingMessageId={playingMessageId}
+        loadingMessageId={loadingMessageId}
+        onToggleSpeak={onToggleSpeak}
       />
       {actionProposals
         .filter((proposal) => proposal.chatId === activeChat.id)

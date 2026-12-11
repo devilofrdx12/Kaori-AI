@@ -4,6 +4,7 @@ import type {
   QuartzwallVerdict,
 } from "./types";
 import { scanText } from "./classifier";
+import { isProhibitedHostOrIp } from "../url-safety";
 
 const KNOWN_TOOLS = new Set([
   "web_search",
@@ -121,12 +122,12 @@ const PRIVATE_KEY_PATTERN = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i
 const STANDALONE_SECRET_PATTERN =
   /\b(?:sk-[a-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|nvapi-[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b/;
 const SECRET_ASSIGNMENT_PATTERN =
-  /\b(api[_ -]?key|client[_ -]?secret|access[_ -]?token|auth[_ -]?token|password|credential)\s*[:=]\s*["']?([^\s"'`]{8,})/gi;
+  /\b(api[_ -]?key|client[_ -]?secret|access[_ -]?token|auth[_ -]?token|password|credential)["']?\s*[:=]\s*["']?([^\s"'`},]{8,})/gi;
 const PLACEHOLDER_SECRET_PATTERN =
   /^(?:your[_-]|example|sample|placeholder|replace[_-]?me|process\.env|env\.|\$\{|<)/i;
 
 const ABUSIVE_SEARCH_PATTERN =
-  /\b(credit card numbers?|password dump|leaked credentials?|api[_ -]?keys?|private keys?|site:pastebin\.com|site:ghostbin|dork|dump)\b/i;
+  /\b(?:credit card numbers?|password dump|password\s+hash(?:es)?|leaked credentials?|api[_ -]?keys?|private keys?|site:pastebin\.com|site:ghostbin|dork|dump|ext:(?:sql|env|pem|key|log|bak)|filetype:(?:sql|env|pem|key)|inurl:(?:\.env|admin|passwd|config)|intitle:\s*["']?index of)\b/i;
 
 const BLOCKED_FETCH_DOMAINS = [
   "pastebin.com",
@@ -156,7 +157,7 @@ function result(
 
 
 function userAskedForDocument(userMessage: string) {
-  return /\b(create|make|generate|write|export|download|save)\b[\s\S]{0,100}\b(document|file|pdf|docx|markdown|md|report|essay|notes|html|css|javascript|typescript|json)\b/i.test(
+  return /\b(create|make|generate|write|export|download|save|build|draft|prepare|give)\b[\s\S]{0,100}\b(document|file|pdf|docx|markdown|md|report|essay|notes|html|css|javascript|typescript|json|guide|template|plan|script|config|summary|article|resume|cv|letter)\b/i.test(
     userMessage
   );
 }
@@ -215,6 +216,11 @@ function validateWebUrl(value: unknown) {
     if (url.username || url.password) {
       return result(false, 85, "URLs with embedded credentials are blocked", [
         signal("url-credentials", 85, "URL embeds credentials"),
+      ]);
+    }
+    if (isProhibitedHostOrIp(url.hostname)) {
+      return result(false, 92, "Internal or metadata network host is blocked by QUARTZWALL policy", [
+        signal("prohibited-internal-host", 92, "Internal or metadata IP/host is prohibited"),
       ]);
     }
     if (domainIsBlocked(url.hostname)) {
@@ -353,14 +359,10 @@ export function validateToolCall(
     const filename = String(toolInput.filename || "");
     const format = String(toolInput.format || "").toLowerCase();
 
-    let docRisk = argScan.risk;
-    const docSignals = [...argScan.signals];
-    let docReason = argScan.reason;
-
     if (!userAskedForDocument(userMessage)) {
-      docRisk = Math.max(docRisk, 30);
-      docSignals.push(signal("missing-user-intent", 30, "Document creation may lack explicit user intent"));
-      if (docReason === "Clean") docReason = "Document creation without explicit user intent";
+      return result(false, 70, "Document creation requires explicit user intent", [
+        signal("missing-user-intent", 70, "Document creation lacks explicit user intent"),
+      ]);
     }
 
     if (!DOCUMENT_FORMATS.has(format)) {
@@ -387,7 +389,7 @@ export function validateToolCall(
       ]);
     }
 
-    return result(true, docRisk, docReason, docSignals);
+    return result(true, argScan.risk, argScan.reason, argScan.signals);
   }
 
   return result(true, argScan.risk, argScan.reason, argScan.signals);

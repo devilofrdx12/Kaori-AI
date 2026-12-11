@@ -26,6 +26,8 @@ import type { Project } from "@/lib/workspace-api";
 import { me, logout as apiLogout, AuthUser } from "./auth";
 import { Play, Pause, RotateCcw } from "lucide-react";
 import { useNetworkStatus } from "@/hooks/use-network-status";
+import { useKaoriVoice } from "@/hooks/use-kaori-voice";
+import type { Emotion as AvatarEmotion } from "@/animation/ExpressionController";
 import NetworkStatusBanner from "./network-status-banner";
 import {
   listChats,
@@ -36,8 +38,6 @@ import {
   buildChatTitle,
   toggleStarChat,
 } from "@/lib/chat-api";
-
-type AvatarEmotion = "idle" | "happy" | "shy" | "caring" | "thinking";
 
 function getInitialModel() {
   return DEFAULT_MODEL;
@@ -94,6 +94,7 @@ function ChatLayoutInner() {
   const [thinkingCap, setThinkingCap] = useState<ThinkingCap>(DEFAULT_THINKING_CAP);
   const [pendingPrompt, setPendingPrompt] = useState<{ text: string; files?: File[] | null; imageDetail?: ImageDetail; featureMode?: ChatFeatureMode; thinkingCap?: ThinkingCap; messageId?: string } | null>(null);
   const [avatarState, setAvatarState] = useState<{ emotion: AvatarEmotion; speaking: boolean }>({ emotion: "idle", speaking: false });
+  const voicePlayer = useKaoriVoice();
 
   const [chats, setChats] = useState<ChatThread[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
@@ -169,6 +170,10 @@ function ChatLayoutInner() {
     if (typeof window !== "undefined") {
       localStorage.setItem("kaori_thinking_cap", nextCap);
     }
+  };
+
+  const handleToggleSpeak = (id: string, text: string) => {
+    void voicePlayer.playMessage(id, text, { expressive: true });
   };
 
   // Init: check auth + load chats
@@ -409,7 +414,11 @@ function ChatLayoutInner() {
       {/* Floating Avatar */}
       {showAvatar && (
         <div className="hidden lg:block fixed bottom-0 right-0 2xl:right-6 w-[260px] 2xl:w-[320px] h-[480px] 2xl:h-[580px] z-[25] pointer-events-none opacity-95 transition-all duration-700 ease-[cubic-bezier(0.34,1.56,0.64,1)] will-change-transform animate-fade-in">
-          <AnimatedAvatar emotion={avatarState.emotion} speaking={avatarState.speaking} />
+          <AnimatedAvatar
+            emotion={voicePlayer.isSpeaking ? voicePlayer.speakingEmotion : avatarState.emotion}
+            speaking={voicePlayer.isSpeaking || avatarState.speaking}
+            audioLevel={voicePlayer.isSpeaking ? voicePlayer.audioLevel : 0}
+          />
         </div>
       )}
 
@@ -458,6 +467,21 @@ function ChatLayoutInner() {
               }}
               onRetry={() => void networkStatus.reconnectNow()}
             />
+            {voicePlayer.error && (
+              <div
+                role="status"
+                className="mt-2 flex items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-900 dark:text-amber-200 backdrop-blur-xl animate-fade-in"
+              >
+                <span className="truncate">{voicePlayer.error}</span>
+                <button
+                  type="button"
+                  onClick={voicePlayer.clearError}
+                  className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
           </div>
 
           {activeTab === "chats" ? (
@@ -483,6 +507,9 @@ function ChatLayoutInner() {
                   onAvatarStateChange={(emotion, speaking) => setAvatarState({ emotion, speaking })}
                   pendingPrompt={pendingPrompt}
                   clearPendingPrompt={() => setPendingPrompt(null)}
+                  playingMessageId={voicePlayer.playingMessageId}
+                  loadingMessageId={voicePlayer.loadingMessageId}
+                  onToggleSpeak={handleToggleSpeak}
                 />
               )}
             </>

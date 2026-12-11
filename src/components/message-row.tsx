@@ -9,7 +9,7 @@ import rehypeHighlight from "rehype-highlight";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import katex from "katex";
-import { Copy, Check, User, Pencil, ChevronDown, Brain, RotateCcw, Download, Globe } from "lucide-react";
+import { Copy, Check, User, Pencil, ChevronDown, Brain, RotateCcw, Download, Globe, Volume2, Square, Loader2 } from "lucide-react";
 import { ChatMessage, ToolResultData } from "./types";
 import CodeBlock from "./code-block";
 import ToolResultCard from "./tool-result-card";
@@ -327,6 +327,9 @@ export const MessageRow = memo((
     copyMessage,
     streamingThinking,
     onRegenerate,
+    isSpeaking,
+    isLoadingVoice,
+    onToggleSpeak,
   }: {
     msg: ChatMessage;
     isEditing: boolean;
@@ -338,6 +341,9 @@ export const MessageRow = memo((
     copyMessage: (id: string, text: string) => void;
     streamingThinking?: string;
     onRegenerate?: (messageId: string) => void;
+    isSpeaking?: boolean;
+    isLoadingVoice?: boolean;
+    onToggleSpeak?: (id: string, text: string) => void;
   }) => {
   const processedContent = useMemo(() => preprocessMarkdown(msg.content), [msg.content]);
 
@@ -470,12 +476,12 @@ export const MessageRow = memo((
             </div>
           )}
 
-          {/* Copy button */}
+          {/* Copy & Voice buttons */}
           {msg.id !== "__streaming__" && msg.content && (
-            <div>
+            <div className="mt-2 flex items-center gap-3">
               <button
                 onClick={() => copyMessage(msg.id, msg.content)}
-                className="mt-2 flex items-center gap-1 text-xs text-secondary hover:text-on-surface opacity-60 sm:opacity-0 sm:group-hover:opacity-100 hover-lift active-press"
+                className="flex items-center gap-1 text-xs text-secondary hover:text-on-surface opacity-60 sm:opacity-0 sm:group-hover:opacity-100 hover-lift active-press"
               >
                 {isCopied ? (
                   <>
@@ -489,6 +495,35 @@ export const MessageRow = memo((
                   </>
                 )}
               </button>
+              {onToggleSpeak && (
+                <button
+                  type="button"
+                  onClick={() => onToggleSpeak(msg.id, msg.content)}
+                  className={`flex items-center gap-1 text-xs hover-lift active-press transition-opacity cursor-pointer ${
+                    isSpeaking || isLoadingVoice
+                      ? "text-primary opacity-100 font-medium"
+                      : "text-secondary hover:text-on-surface opacity-85 hover:opacity-100"
+                  }`}
+                  title={isSpeaking ? "Stop Kaori voice" : "Listen to Kaori"}
+                >
+                  {isLoadingVoice ? (
+                    <>
+                      <Loader2 size={12} className="animate-spin" />
+                      Speaking…
+                    </>
+                  ) : isSpeaking ? (
+                    <>
+                      <Square size={11} className="fill-current" />
+                      Stop
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 size={12} />
+                      Listen
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           )}
 
@@ -523,6 +558,8 @@ export const MessageRow = memo((
     prevProps.isEditing === nextProps.isEditing &&
     (prevProps.isEditing ? prevProps.editText === nextProps.editText : true) &&
     prevProps.isCopied === nextProps.isCopied &&
+    prevProps.isSpeaking === nextProps.isSpeaking &&
+    prevProps.isLoadingVoice === nextProps.isLoadingVoice &&
     prevProps.streamingThinking === nextProps.streamingThinking &&
     prevProps.msg.stopped === nextProps.msg.stopped &&
     prevProps.msg.error === nextProps.msg.error &&

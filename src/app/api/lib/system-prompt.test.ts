@@ -38,4 +38,18 @@ test("personality core contains web access and visual search directives", () => 
   assert.ok(KAORI_PERSONALITY_CORE.includes("VISUAL SEARCH DIRECTIVE"), "Should include visual directive");
   assert.ok(KAORI_PERSONALITY_CORE.includes("ANTI-HALLUCINATION"), "Should include anti-hallucination rules");
   assert.ok(!KAORI_PERSONALITY_CORE.includes("NEVER skip the web_search step"), "Should not force unconditional web_search on OCR/math/general vision");
+  assert.ok(KAORI_PERSONALITY_CORE.includes("3-BEAT DELIVERY"), "Should include expressive 3-beat delivery");
+  assert.ok(KAORI_PERSONALITY_CORE.includes("Chotto matte~"), "Should include natural Japanese conversational cadence");
+  assert.ok(KAORI_PERSONALITY_CORE.includes("Daijoubu da yo~"), "Should include stronger Tokyo conversational cadence");
+  assert.ok(KAORI_PERSONALITY_CORE.includes("ZERO INTELLIGENCE LOSS"), "Should enforce strict separation between persona and technical reasoning");
+  assert.ok(KAORI_PERSONALITY_CORE.includes("DIALOGUE ANCHORS"), "Should include few-shot dialogue anchors");
+  assert.ok(KAORI_PERSONALITY_CORE.length < 6000, `System prompt should stay compact (~<=1500 tokens), got ${KAORI_PERSONALITY_CORE.length} chars`);
+});
+
+test("places dynamic context sections before trailing time context for prefix caching", () => {
+  const prompt = buildSystemPrompt(false, ["<project_instructions>Keep APIs RESTful</project_instructions>"]);
+  const coreIdx = prompt.indexOf("VOICE & PERSONA");
+  const projIdx = prompt.indexOf("<project_instructions>");
+  const timeIdx = prompt.indexOf("CURRENT TIME CONTEXT");
+  assert.ok(coreIdx >= 0 && projIdx > coreIdx && timeIdx > projIdx);
 });

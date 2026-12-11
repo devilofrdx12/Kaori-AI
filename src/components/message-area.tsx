@@ -28,6 +28,9 @@ export default function MessageArea({
   onRetryMessage,
   onStop,
   bottomRef,
+  playingMessageId,
+  loadingMessageId,
+  onToggleSpeak,
 }: {
   messages?: ChatMessage[];
   typing: boolean;
@@ -42,6 +45,9 @@ export default function MessageArea({
   onRetryMessage?: (message: ChatMessage) => void;
   onStop?: () => void;
   bottomRef?: React.RefObject<HTMLDivElement | null>;
+  playingMessageId?: string | null;
+  loadingMessageId?: string | null;
+  onToggleSpeak?: (id: string, text: string) => void;
 }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
@@ -155,6 +161,9 @@ export default function MessageArea({
         copyMessage={copyMessage}
         streamingThinking={msg.id === "__streaming__" ? streamingThinking : undefined}
         onRegenerate={handleRegenerate}
+        isSpeaking={playingMessageId === msg.id}
+        isLoadingVoice={loadingMessageId === msg.id}
+        onToggleSpeak={onToggleSpeak}
       />
     </div>
   );

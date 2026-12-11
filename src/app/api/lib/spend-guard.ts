@@ -5,8 +5,8 @@ function readPositiveUsdEnv(name: string, fallback: number) {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
-export const DAILY_LIMIT = readPositiveUsdEnv("DAILY_SPEND_LIMIT_USD", 2.0);
-export const DAILY_PRO_LIMIT = readPositiveUsdEnv("DAILY_PRO_SPEND_LIMIT_USD", 25.0);
+export const DAILY_LIMIT = readPositiveUsdEnv("DAILY_SPEND_LIMIT_USD", 3.0);
+export const DAILY_PRO_LIMIT = readPositiveUsdEnv("DAILY_PRO_SPEND_LIMIT_USD", 30.0);
 export const CHAT_REQUEST_RESERVE_USD = readPositiveUsdEnv("CHAT_REQUEST_RESERVE_USD", 0.1);
 
 function startOfCurrentUtcDay() {

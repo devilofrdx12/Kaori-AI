@@ -227,16 +227,37 @@ export default function AnimeCharacter({
     const core = coreRef.current;
     if (!core) return;
 
+    const baseBrowByEmotion: Record<Emotion, number> = {
+      idle: 0,
+      happy: 0.32,
+      shy: -0.56,
+      caring: 0.1,
+      excited: -0.3,
+      thinking: 0,
+      sad: -0.56,
+    };
+
     if (!speaking) {
       setSafe(core, "ParamMouthOpenY", 0, 1);
+      setSafe(core, "ParamAngleZ", 0, 0.25);
+      setSafe(core, "ParamBrowLY", baseBrowByEmotion[emotion] ?? 0, 0.25);
+      setSafe(core, "ParamBrowRY", baseBrowByEmotion[emotion] ?? 0, 0.25);
       return;
     }
 
     const clamped = Math.max(0, Math.min(audioLevel || 0, 1));
     const mouthValue = 0.05 + clamped * 1.1;
+    const nowSec = performance.now() * 0.001;
+    const nodOffset = -clamped * 2.2 + Math.sin(nowSec * 5.2) * clamped * 1.1;
+    const tiltOffset = Math.sin(nowSec * 3.8) * (0.6 + clamped * 2.1);
+    const browLift = (baseBrowByEmotion[emotion] ?? 0) + clamped * 0.28;
 
     setSafe(core, "ParamMouthOpenY", Math.min(mouthValue, 1.2), 1);
-  }, [audioLevel, speaking]);
+    setSafe(core, "ParamAngleY", nodOffset, 0.22);
+    setSafe(core, "ParamAngleZ", tiltOffset, 0.22);
+    setSafe(core, "ParamBrowLY", browLift, 0.25);
+    setSafe(core, "ParamBrowRY", browLift, 0.25);
+  }, [audioLevel, speaking, emotion]);
 
   return (
     <div
