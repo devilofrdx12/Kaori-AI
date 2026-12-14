@@ -146,10 +146,12 @@ function createFakeIndexedDb(): {
               }),
             count: () => wrapReq(() => currentStore.size),
             index: (idxName: string) => ({
-              openCursor: () => {
+              openCursor: (_range?: unknown, direction: IDBCursorDirection = "next") => {
                 pendingOps += 1;
-                const entries = [...currentStore.values()].sort(
-                  (a, b) => Number(a[idxName] ?? 0) - Number(b[idxName] ?? 0)
+                const entries = [...currentStore.values()].sort((a, b) =>
+                  direction === "prev"
+                    ? Number(b[idxName] ?? 0) - Number(a[idxName] ?? 0)
+                    : Number(a[idxName] ?? 0) - Number(b[idxName] ?? 0)
                 );
                 let cursorIndex = 0;
                 const cursorReq: Partial<IDBRequest<IDBCursorWithValue | null>> & {
@@ -328,4 +330,32 @@ test("VoiceAudioCache persists across instances (page reload) and evicts LRU ent
   assert.equal(await session2.get(key25), null);
   await session2.clear();
   assert.equal(await session2.get(keys[0]), null);
+});
+
+test("VoiceAudioCache LRU eviction remains deterministic across instances when Date.now() does not advance", async () => {
+  const originalNow = Date.now;
+  Date.now = () => 1_700_000_000_000;
+  try {
+    const { factory } = createFakeIndexedDb();
+    const session1 = new VoiceAudioCache({ idbFactory: factory, maxEntries: 25 });
+    const keys: string[] = [];
+    for (let i = 0; i < 25; i++) {
+      const k = computeVoiceCacheKey(`frozen-clock-${i}`, "Leda", true);
+      keys.push(k);
+      await session1.set(k, [makeChunk([i])], { messageId: `frozen-${i}` });
+    }
+
+    const session2 = new VoiceAudioCache({ idbFactory: factory, maxEntries: 25 });
+    const hit0 = await session2.get(keys[0]);
+    assert.ok(hit0);
+
+    const key25 = computeVoiceCacheKey("frozen-clock-25", "Leda", true);
+    await session2.set(key25, [makeChunk([25])], { messageId: "frozen-25" });
+
+    assert.equal(await session2.get(keys[1]), null, "keys[1] should be evicted deterministically even on frozen clock");
+    assert.ok(await session2.get(keys[0]), "Recently accessed keys[0] must survive eviction on frozen clock");
+    assert.ok(await session2.get(key25), "Newly inserted key25 must remain cached");
+  } finally {
+    Date.now = originalNow;
+  }
 });

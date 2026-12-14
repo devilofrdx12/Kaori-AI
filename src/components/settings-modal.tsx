@@ -14,6 +14,7 @@ import {
   DEFAULT_THINKING_CAP,
   MODEL_OPTIONS,
   THINKING_CAP_OPTIONS,
+  getModelOption,
   getThinkingCapSelectedTextClass,
   type ThinkingCap,
 } from "./types";
@@ -130,8 +131,11 @@ function CustomSelect({
       }
     };
     // Timeout prevents the click that opens the menu from instantly closing it
-    setTimeout(() => window.addEventListener("click", handleClickOutside), 10);
-    return () => window.removeEventListener("click", handleClickOutside);
+    const timerId = window.setTimeout(() => window.addEventListener("click", handleClickOutside), 10);
+    return () => {
+      window.clearTimeout(timerId);
+      window.removeEventListener("click", handleClickOutside);
+    };
   }, [open]);
 
   const sizeClasses = size === "lg" 
@@ -200,7 +204,7 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
   });
   const [provider, setProvider] = useState(() => {
     const storedModel = getStoredValue("kaori_model", DEFAULT_MODEL);
-    return MODEL_OPTIONS.find((option) => option.id === storedModel)?.provider || "groq";
+    return getModelOption(storedModel)?.provider || getModelOption(DEFAULT_MODEL)?.provider || "groq";
   });
   const [thinkingCap, setThinkingCap] = useState<ThinkingCap>(() => {
     const stored = getStoredValue("kaori_thinking_cap", DEFAULT_THINKING_CAP);
@@ -230,7 +234,7 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
       const storedModel = getStoredValue("kaori_model", DEFAULT_MODEL);
       const validModel = MODEL_OPTIONS.some((option) => option.id === storedModel) ? storedModel : DEFAULT_MODEL;
       setModel(validModel);
-      setProvider(MODEL_OPTIONS.find((option) => option.id === validModel)?.provider || "groq");
+      setProvider(getModelOption(validModel)?.provider || getModelOption(DEFAULT_MODEL)?.provider || "groq");
       const storedCap = getStoredValue("kaori_thinking_cap", DEFAULT_THINKING_CAP);
       if (THINKING_CAP_OPTIONS.some((option) => option.id === storedCap)) {
         setThinkingCap(storedCap as ThinkingCap);
@@ -295,7 +299,7 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
     setProvider(supportedProvider);
     localStorage.setItem("kaori_provider", supportedProvider);
     const defaultModels: Record<string, string> = {
-      google: "gemini-3.5-flash",
+      google: "gemini-4-hydrogen",
       groq: "openai/gpt-oss-120b",
       nvidia: "nvidia/nemotron-3-ultra-550b-a55b",
     };
@@ -308,6 +312,11 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
   const handleModelChange = (newModel: string) => {
     setModel(newModel);
     localStorage.setItem("kaori_model", newModel);
+    const matched = getModelOption(newModel);
+    if (matched) {
+      setProvider(matched.provider);
+      localStorage.setItem("kaori_provider", matched.provider);
+    }
     window.dispatchEvent(new Event("kaori_settings_changed"));
   };
 
@@ -407,7 +416,16 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
 
       // Export settings
       const settings: Record<string, string | null> = {};
-      ['kaori_theme', 'kaori_accent', 'kaori_font', 'kaori_provider', 'kaori_model', 'kaori_study_mode'].forEach(key => {
+      [
+        "kaori_theme",
+        "kaori_accent",
+        "kaori_font",
+        "kaori_provider",
+        "kaori_model",
+        "kaori_thinking_cap",
+        "kaori_voice_lang",
+        "kaori_study_mode",
+      ].forEach((key) => {
         settings[key] = localStorage.getItem(key);
       });
       chatFolder?.file('settings.json', JSON.stringify(settings, null, 2));
@@ -448,6 +466,7 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
   };
 
   useEffect(() => {
+    if (!isOpen) return;
     const urlParams = new URLSearchParams(window.location.search);
     const success = urlParams.get("success");
     const error = urlParams.get("error");
@@ -474,6 +493,12 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
       message = "Error: Something went wrong.";
     }
     if (!message) return;
+
+    urlParams.delete("success");
+    urlParams.delete("error");
+    const remainingSearch = urlParams.toString();
+    const cleanedUrl = `${window.location.pathname}${remainingSearch ? `?${remainingSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", cleanedUrl);
 
     const timeoutId = window.setTimeout(() => {
       setStatusMsg(message);
@@ -763,12 +788,16 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
                           <div className="font-medium text-neutral-900 dark:text-neutral-100">Study Mode</div>
                           <div className="text-sm text-neutral-500">Provide hints instead of direct answers.</div>
                         </div>
-                        <div 
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={studyMode}
+                          aria-label="Toggle Study Mode"
                           onClick={toggleStudyMode}
                           className={`relative h-6 w-10 shrink-0 cursor-pointer rounded-full transition-colors ${studyMode ? 'bg-primary' : 'bg-neutral-200 dark:bg-neutral-700'}`}
                         >
                           <div className={`w-4 h-4 bg-white rounded-full absolute top-1 transition-all ${studyMode ? 'right-1' : 'left-1'}`}></div>
-                        </div>
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -885,7 +914,7 @@ export default function SettingsModal({ isOpen, onClose }: Props) {
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[13px] font-medium text-neutral-500 dark:text-neutral-400">
                           <span>{isPro ? "No daily limit" : "Resets at 00:00 UTC"}</span>
                           <span>
-                            {usageData?.messagesToday ?? 0} msgs · {usageData?.toolsUsed ?? 0} tool calls · ${(usageData?.dailySpendUsd ?? 0).toFixed(4)} / ${(usageData?.dailyLimitUsd ?? 2).toFixed(2)}
+                            {usageData?.messagesToday ?? 0} msgs · {usageData?.toolsUsed ?? 0} tool calls · ${(usageData?.dailySpendUsd ?? 0).toFixed(4)} / ${(usageData?.dailyLimitUsd ?? 3).toFixed(2)}
                           </span>
                         </div>
                       </div>

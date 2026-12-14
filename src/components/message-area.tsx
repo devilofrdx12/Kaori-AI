@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 import { Virtuoso } from "react-virtuoso";
 import Image from "next/image";
 import { WifiOff, RefreshCw } from "lucide-react";
 import { ChatMessage } from "./types";
 import ModelCouncilProgress, { type CouncilStatus } from "./model-council-progress";
 import type { ConnectionStatus } from "@/lib/chat-api";
+import { extractThinkingAndContent, stripXmlToolCalls } from "@/lib/utils";
 import TypingIndicator from "./typing-indicator";
 import ThinkingIndicator from "./thinking-indicator";
 import ToolResultCard from "./tool-result-card";
@@ -35,7 +36,7 @@ export default function MessageArea({
   messages?: ChatMessage[];
   typing: boolean;
   toolInProgress?: string | null;
-  toolResults?: { tool: string; result: string }[];
+  toolResults?: { tool: string; result: string; input?: unknown }[];
   connectionStatus?: ConnectionStatus;
   streamingText?: string;
   streamingThinking?: string;
@@ -56,29 +57,8 @@ export default function MessageArea({
 
   // Memoize cleaned historical messages — only recomputes when messages array changes, NOT on every streaming chunk
   const cleanedHistoricalMessages = useMemo(() => {
-    const stripToolCalls = (text: string) => {
-      if (!text || !text.includes("<tool_call>")) return text;
-      return text.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/g, "").trim();
-    };
-
     return messages.map((m) => {
-      let content = stripToolCalls(m.content);
-      let thinking = m.thinking;
-      if (!thinking && typeof content === "string") {
-        if (content.includes("<think>")) {
-          const thinkMatch = content.match(/<think>([\s\S]*?)<\/think>/i);
-          if (thinkMatch) {
-            thinking = thinkMatch[1].trim();
-            content = content.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-          }
-        } else if (content.includes("<reasoning_summary>")) {
-          const summaryMatch = content.match(/<reasoning_summary>([\s\S]*?)<\/reasoning_summary>/i);
-          if (summaryMatch) {
-            thinking = summaryMatch[1].trim();
-            content = content.replace(/<reasoning_summary>[\s\S]*?<\/reasoning_summary>/gi, "").replace(/<final_answer>|<\/final_answer>/gi, "").trim();
-          }
-        }
-      }
+      const { content, thinking } = extractThinkingAndContent(m.content, m.thinking);
       return {
         ...m,
         content,
@@ -92,59 +72,60 @@ export default function MessageArea({
       return cleanedHistoricalMessages;
     }
 
-    // Strip XML tool calls (complete or partial during streaming) from visibility
-    const stripToolCalls = (text: string) => {
-      if (!text || !text.includes("<tool_call>")) return text;
-      return text.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/g, "").trim();
-    };
-
     return [
       ...cleanedHistoricalMessages,
       {
         id: "__streaming__",
         role: "assistant" as const,
-        content: stripToolCalls(streamingText || ""),
+        content: stripXmlToolCalls(streamingText || ""),
         thinking: streamingThinking || undefined,
         toolResults: toolResults && toolResults.length > 0
           ? toolResults.map((tr) => ({
               toolName: tr.tool,
               result: tr.result,
+              input: tr.input,
             }))
           : undefined,
       },
     ];
   }, [cleanedHistoricalMessages, streamingText, streamingThinking, toolResults]);
 
-  
-
-  const copyMessage = async (id: string, text: string) => {
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyMessage = useCallback(async (id: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
-      setTimeout(() => setCopiedId(null), 2000);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedId(null), 2000);
     } catch (err) {
       console.error("Copy failed:", err);
     }
-  };
+  }, []);
+
+  const handleRegenerateRef = useRef<(id: string) => void>(() => {});
+  useEffect(() => {
+    handleRegenerateRef.current = (id: string) => {
+      const idx = allMessages.findIndex((m) => m.id === id);
+      if (idx > 0 && (onRetryMessage || onEditSubmit)) {
+        // Find the last user message before this stopped message
+        for (let i = idx - 1; i >= 0; i--) {
+          if (allMessages[i].role === "user") {
+            const userMsg = allMessages[i];
+            if (onRetryMessage) onRetryMessage(userMsg);
+            else onEditSubmit?.(userMsg.id, userMsg.content);
+            break;
+          }
+        }
+      }
+    };
+  }, [allMessages, onRetryMessage, onEditSubmit]);
+  const handleRegenerate = useCallback((id: string) => {
+    handleRegenerateRef.current(id);
+  }, []);
 
   if (allMessages.length === 0 && !typing && !toolInProgress) {
     return null; // Empty state is handled by ChatLayout
   }
-
-  const handleRegenerate = (id: string) => {
-    const idx = allMessages.findIndex((m) => m.id === id);
-    if (idx > 0 && (onRetryMessage || onEditSubmit)) {
-      // Find the last user message before this stopped message
-      for (let i = idx - 1; i >= 0; i--) {
-        if (allMessages[i].role === "user") {
-          const userMsg = allMessages[i];
-          if (onRetryMessage) onRetryMessage(userMsg);
-          else onEditSubmit?.(userMsg.id, userMsg.content);
-          break;
-        }
-      }
-    }
-  };
 
   const renderItem = (index: number, msg: ChatMessage) => (
     <div
@@ -243,7 +224,7 @@ export default function MessageArea({
 
               {/* Tool results — only show before text or thinking starts streaming */}
               {!streamingText && !streamingThinking && toolResults?.map((tr, i) => (
-                <ToolResultCard key={`tr-${i}`} toolName={tr.tool} result={tr.result} />
+                <ToolResultCard key={`tr-${i}`} toolName={tr.tool} result={tr.result} input={tr.input} />
               ))}
 
               {/* Tool in progress */}

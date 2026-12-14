@@ -200,6 +200,8 @@ export type VoiceCacheOptions = {
   idbFactory?: IDBFactory | null;
 };
 
+let globalLastTimestamp = 0;
+
 export class VoiceAudioCache {
   private readonly dbName: string;
   private readonly storeName: string;
@@ -215,10 +217,13 @@ export class VoiceAudioCache {
     this.explicitIdbFactory = options.idbFactory;
   }
 
-  private nextTimestamp(): number {
+  private nextTimestamp(minFloor = 0): number {
     const now = Date.now();
-    this.lastTimestamp = now > this.lastTimestamp ? now : this.lastTimestamp + 1;
-    return this.lastTimestamp;
+    const base = Math.max(globalLastTimestamp, this.lastTimestamp, minFloor);
+    const next = now > base ? now : base + 1;
+    this.lastTimestamp = next;
+    globalLastTimestamp = next;
+    return next;
   }
 
   private openDb(): Promise<IDBDatabase | null> {
@@ -308,7 +313,9 @@ export class VoiceAudioCache {
 
             store.put({
               ...record,
-              lastAccessedAt: this.nextTimestamp(),
+              lastAccessedAt: this.nextTimestamp(
+                typeof record.lastAccessedAt === "number" ? record.lastAccessedAt : 0
+              ),
             });
           };
 
@@ -408,7 +415,9 @@ export class VoiceAudioCache {
             if (!record) return;
             store.put({
               ...record,
-              lastAccessedAt: this.nextTimestamp(),
+              lastAccessedAt: this.nextTimestamp(
+                typeof record.lastAccessedAt === "number" ? record.lastAccessedAt : 0
+              ),
             });
           };
           tx.oncomplete = () => resolve();

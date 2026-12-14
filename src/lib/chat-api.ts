@@ -32,11 +32,25 @@ async function silentRefresh(): Promise<boolean> {
   }
 }
 
-function isNetworkFailure(err: unknown): boolean {
-  if (typeof window !== "undefined" && !navigator.onLine) return true;
-  if (err instanceof TypeError) return true;
+export class StreamInterruptedError extends Error {
+  constructor(message = "Stream connection closed prematurely") {
+    super(message);
+    this.name = "StreamInterruptedError";
+  }
+}
+
+export function isNetworkFailure(err: unknown): boolean {
+  if (err instanceof StreamInterruptedError) return true;
+  if (typeof window !== "undefined" && typeof navigator !== "undefined" && !navigator.onLine) {
+    return true;
+  }
   const msg = err instanceof Error ? err.message : String(err);
-  return /failed to fetch|networkerror|network request failed|load failed|network connection|internet|stream|aborted|socket|econnreset/i.test(
+  if (err instanceof TypeError) {
+    return /failed to fetch|networkerror|network request failed|load failed|network connection|fetch/i.test(
+      msg
+    );
+  }
+  return /failed to fetch|networkerror|network request failed|load failed|network connection|internet|socket|econnreset|err_network|err_internet_disconnected/i.test(
     msg
   );
 }
@@ -177,14 +191,14 @@ export async function createChat(title?: string, projectId?: string | null): Pro
 }
 
 export async function fetchChat(chatId: string) {
-  return jsonFetchWithRetry(`/api/chats/${chatId}`, {
+  return jsonFetchWithRetry(`/api/chats/${encodeURIComponent(chatId)}`, {
     headers: AJAX_HEADERS,
     cache: "no-store",
   });
 }
 
 export async function renameChat(chatId: string, title: string) {
-  return jsonFetchWithRetry(`/api/chats/${chatId}`, {
+  return jsonFetchWithRetry(`/api/chats/${encodeURIComponent(chatId)}`, {
     method: "PATCH",
     headers: { ...AJAX_HEADERS, "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
@@ -192,14 +206,14 @@ export async function renameChat(chatId: string, title: string) {
 }
 
 export async function deleteChat(chatId: string) {
-  return jsonFetchWithRetry(`/api/chats/${chatId}`, {
+  return jsonFetchWithRetry(`/api/chats/${encodeURIComponent(chatId)}`, {
     method: "DELETE",
     headers: AJAX_HEADERS,
   });
 }
 
 export async function toggleStarChat(chatId: string, isStarred: boolean) {
-  return jsonFetchWithRetry(`/api/chats/${chatId}`, {
+  return jsonFetchWithRetry(`/api/chats/${encodeURIComponent(chatId)}`, {
     method: "PATCH",
     headers: { ...AJAX_HEADERS, "Content-Type": "application/json" },
     body: JSON.stringify({ is_starred: isStarred }),
@@ -372,77 +386,93 @@ export async function sendMessage({
       const decoder = new TextDecoder();
       let buffer = "";
 
+      const consumeLines = (lines: string[]): "done" | "error" | "continue" => {
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, "");
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (!data) continue;
+
+          let event: any;
+          try {
+            event = JSON.parse(data);
+          } catch {
+            // Skip malformed stream chunks.
+            continue;
+          }
+
+          switch (event.type) {
+            case "text":
+              pendingTextChunk += event.text;
+              scheduleFlush();
+              break;
+            case "thinking_delta":
+              pendingThinkingChunk += event.text;
+              scheduleFlush();
+              break;
+            case "tool_use_start":
+              flush();
+              onToolStart?.(event.tool);
+              break;
+            case "tool_executing":
+              flush();
+              onToolExecuting?.(event.tool);
+              break;
+            case "action_proposal":
+              if (
+                event.action &&
+                typeof event.action.id === "string" &&
+                typeof event.action.appName === "string" &&
+                typeof event.action.uriScheme === "string" &&
+                typeof event.action.fallbackUrl === "string"
+              ) {
+                flush();
+                onActionProposal?.(event.action as ActionProposal);
+              }
+              break;
+            case "tool_result":
+              flush();
+              onToolResult?.(event.tool, event.result, event.input);
+              break;
+            case "council_status":
+              flush();
+              onCouncilStatus?.(event);
+              break;
+            case "done":
+              receivedDoneEvent = true;
+              if (flushTimer) clearTimeout(flushTimer);
+              flush();
+              onConnectionStatus?.("online");
+              onDone();
+              return "done";
+            case "error":
+              if (flushTimer) clearTimeout(flushTimer);
+              flush();
+              onConnectionStatus?.("online");
+              onError(event.error);
+              return "error";
+          }
+        }
+        return "continue";
+      };
+
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            const outcome = consumeLines(buffer.split("\n"));
+            if (outcome !== "continue") return;
+          }
+          break;
+        }
 
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() || "";
 
-        for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-          const data = line.slice(6).trim();
-          if (!data) continue;
-
-          try {
-            const event = JSON.parse(data);
-
-            switch (event.type) {
-              case "text":
-                pendingTextChunk += event.text;
-                scheduleFlush();
-                break;
-              case "thinking_delta":
-                pendingThinkingChunk += event.text;
-                scheduleFlush();
-                break;
-              case "tool_use_start":
-                flush();
-                onToolStart?.(event.tool);
-                break;
-              case "tool_executing":
-                flush();
-                onToolExecuting?.(event.tool);
-                break;
-              case "action_proposal":
-                if (
-                  event.action &&
-                  typeof event.action.id === "string" &&
-                  typeof event.action.appName === "string" &&
-                  typeof event.action.uriScheme === "string" &&
-                  typeof event.action.fallbackUrl === "string"
-                ) {
-                  flush();
-                  onActionProposal?.(event.action as ActionProposal);
-                }
-                break;
-              case "tool_result":
-                flush();
-                onToolResult?.(event.tool, event.result, event.input);
-                break;
-              case "council_status":
-                flush();
-                onCouncilStatus?.(event);
-                break;
-              case "done":
-                receivedDoneEvent = true;
-                if (flushTimer) clearTimeout(flushTimer);
-                flush();
-                onConnectionStatus?.("online");
-                onDone();
-                return;
-              case "error":
-                if (flushTimer) clearTimeout(flushTimer);
-                flush();
-                onConnectionStatus?.("online");
-                onError(event.error);
-                return;
-            }
-          } catch {
-            // Skip malformed stream chunks.
-          }
-        }
+        const outcome = consumeLines(lines);
+        if (outcome !== "continue") return;
       }
 
       if (flushTimer) clearTimeout(flushTimer);
@@ -456,7 +486,7 @@ export async function sendMessage({
       }
 
       // If the stream closed prematurely without a `done` or `error` event, treat it as an interrupted stream.
-      throw new TypeError("Stream connection closed prematurely");
+      throw new StreamInterruptedError("Stream connection closed prematurely");
     } catch (err) {
       if (flushTimer) clearTimeout(flushTimer);
       if (signal?.aborted) {
@@ -497,7 +527,7 @@ export async function sendMessage({
               onResetStream?.();
               if (Array.isArray(savedAssistantMsg.toolResults)) {
                 for (const tr of savedAssistantMsg.toolResults) {
-                  onToolResult?.(tr.toolName, tr.result);
+                  onToolResult?.(tr.toolName, tr.result, tr.input);
                 }
               }
               if (savedAssistantMsg.thinking) onThinking?.(savedAssistantMsg.thinking);
