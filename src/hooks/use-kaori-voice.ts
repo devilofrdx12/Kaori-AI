@@ -429,18 +429,21 @@ export function useKaoriVoice() {
       };
 
       try {
+        let skipL2Lookup = false;
         const l1Cached = getL1CacheEntry(cacheRef.current, cacheKey);
         if (l1Cached && l1Cached.text === sanitized) {
           void touchCachedVoiceEntry(cacheKey);
           const handled = await playCachedChunks(l1Cached.chunks);
           if (handled) return;
           cacheRef.current.delete(cacheKey);
-          void deleteCachedVoiceEntry(cacheKey);
+          await deleteCachedVoiceEntry(cacheKey);
+          if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+          skipL2Lookup = true;
         }
 
         setLoadingMessageId(messageId);
 
-        const l2Entry = await getCachedVoiceEntry(cacheKey);
+        const l2Entry = skipL2Lookup ? null : await getCachedVoiceEntry(cacheKey);
         if (controller.signal.aborted || activeIdRef.current !== messageId) return;
 
         if (l2Entry && l2Entry.chunks.length > 0) {
@@ -453,7 +456,9 @@ export function useKaoriVoice() {
           const handled = await playCachedChunks(l2Entry.chunks);
           if (handled) return;
           cacheRef.current.delete(cacheKey);
-          void deleteCachedVoiceEntry(cacheKey);
+          await deleteCachedVoiceEntry(cacheKey);
+          if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+          setLoadingMessageId(messageId);
         }
 
         type SafeFetchOutcome =

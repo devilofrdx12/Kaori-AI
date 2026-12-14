@@ -70,6 +70,14 @@ test("formatTtsErrorMessage surfaces clear retry countdowns and server messages"
     "Daily spend limit ($3.00) reached. Resets tomorrow."
   );
   assert.equal(
+    formatTtsErrorMessage(new TtsRequestError("TTS provider returned 429", 429)),
+    "Kaori voice rate limit reached — please wait a moment and try again."
+  );
+  assert.equal(
+    formatTtsErrorMessage(new TtsRequestError("TTS request failed (429)", 429)),
+    "Kaori voice rate limit reached — please wait a moment and try again."
+  );
+  assert.equal(
     formatTtsErrorMessage(new TtsRequestError("Unauthorized", 401)),
     "Session expired — please sign in again to play Kaori's voice."
   );

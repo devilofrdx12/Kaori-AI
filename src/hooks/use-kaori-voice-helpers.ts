@@ -94,13 +94,17 @@ export function shouldAbortTtsQueue(
   return false;
 }
 
+function isGenericTtsStatusMessage(message: string): boolean {
+  return /^TTS (?:request failed|provider returned)\b/i.test(message.trim());
+}
+
 export function formatTtsErrorMessage(err: unknown): string {
   if (err instanceof TtsRequestError) {
     if (err.status === 429) {
       if (err.retryAfterSec !== undefined) {
         return `Kaori voice rate limit reached — please wait ${err.retryAfterSec}s and try again.`;
       }
-      if (err.message && !/^TTS request failed/i.test(err.message)) {
+      if (err.message && !isGenericTtsStatusMessage(err.message)) {
         return err.message;
       }
       return "Kaori voice rate limit reached — please wait a moment and try again.";
@@ -109,14 +113,14 @@ export function formatTtsErrorMessage(err: unknown): string {
       if (
         err.message &&
         err.message !== "Unauthorized" &&
-        !/^TTS request failed/i.test(err.message)
+        !isGenericTtsStatusMessage(err.message)
       ) {
         return err.message;
       }
       return "Session expired — please sign in again to play Kaori's voice.";
     }
     if (err.status === 403) {
-      if (err.message && !/^TTS request failed/i.test(err.message)) {
+      if (err.message && !isGenericTtsStatusMessage(err.message)) {
         return err.message;
       }
       return "Voice playback is not authorized for this session.";
