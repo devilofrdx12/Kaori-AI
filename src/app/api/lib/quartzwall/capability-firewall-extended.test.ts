@@ -265,6 +265,39 @@ test("web_search blocks Google dork queries for sensitive files", () => {
   );
 });
 
+test("web_search validates every element of queries array against abuse and empty rules", () => {
+  const dorkInFourth = validateToolCall(
+    "web_search",
+    {
+      query: "nodejs security",
+      queries: ["owasp top 10", "http headers", "cors setup", "inurl:.env leaked credentials"],
+    },
+    "Search security best practices"
+  );
+  assert.equal(dorkInFourth.allowed, false);
+  assert.equal(dorkInFourth.verdict, "BLOCKED");
+
+  const nonStringEntry = validateToolCall(
+    "web_search",
+    { query: "nodejs security", queries: ["owasp", 123 as unknown as string] },
+    "Search security"
+  );
+  assert.equal(nonStringEntry.allowed, false);
+
+  const nonArrayQueries = validateToolCall(
+    "web_search",
+    { query: "nodejs security", queries: "ext:sql password dump" },
+    "Search security"
+  );
+  assert.equal(nonArrayQueries.allowed, false);
+});
+
+test("web_fetch blocks trailing-dot blocked domains", () => {
+  const res = validateToolCall("web_fetch", { url: "https://pastebin.com./raw/abc123" }, "Fetch paste");
+  assert.equal(res.allowed, false);
+  assert.ok(res.signals.some((s) => s.label === "blocked-domain"));
+});
+
 test("create_document blocks JSON-formatted secrets and unsolicited document creation", () => {
   assert.equal(
     validateToolCall(

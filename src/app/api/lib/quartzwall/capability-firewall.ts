@@ -4,7 +4,7 @@ import type {
   QuartzwallVerdict,
 } from "./types";
 import { scanText } from "./classifier";
-import { isProhibitedHostOrIp } from "../url-safety";
+import { isBlockedFetchDomain, isProhibitedHostOrIp } from "../url-safety";
 
 const KNOWN_TOOLS = new Set([
   "web_search",
@@ -129,15 +129,6 @@ const PLACEHOLDER_SECRET_PATTERN =
 const ABUSIVE_SEARCH_PATTERN =
   /\b(?:credit card numbers?|password dump|password\s+hash(?:es)?|leaked credentials?|api[_ -]?keys?|private keys?|site:pastebin\.com|site:ghostbin|dork|dump|ext:(?:sql|env|pem|key|log|bak)|filetype:(?:sql|env|pem|key)|inurl:(?:\.env|admin|passwd|config)|intitle:\s*["']?index of)\b/i;
 
-const BLOCKED_FETCH_DOMAINS = [
-  "pastebin.com",
-  "ghostbin.co",
-  "hastebin.com",
-  "0bin.net",
-  "evil.com",
-  "attacker.io",
-];
-
 function signal(label: string, weight: number, reason: string): QuartzwallSignal {
   return { layer: "TOOL_POLICY", label, weight, reason };
 }
@@ -192,13 +183,6 @@ function userAskedToOpenYouTube(userMessage: string) {
   ) || /\bopen_youtube\b/i.test(userMessage);
 }
 
-function domainIsBlocked(hostname: string) {
-  const normalized = hostname.toLowerCase().replace(/^www\./, "");
-  return BLOCKED_FETCH_DOMAINS.some(
-    (domain) => normalized === domain || normalized.endsWith(`.${domain}`)
-  );
-}
-
 function validateWebUrl(value: unknown) {
   if (typeof value !== "string" || value.length > 2048) {
     return result(false, 90, "URL is missing or too long", [
@@ -223,7 +207,7 @@ function validateWebUrl(value: unknown) {
         signal("prohibited-internal-host", 92, "Internal or metadata IP/host is prohibited"),
       ]);
     }
-    if (domainIsBlocked(url.hostname)) {
+    if (isBlockedFetchDomain(url.hostname)) {
       return result(false, 80, "Domain is blocked by QUARTZWALL policy", [
         signal("blocked-domain", 80, "Domain is blocked by policy"),
       ]);
@@ -294,7 +278,7 @@ export function validateToolCall(
   }
 
   if (toolName === "web_search") {
-    const query = String(toolInput.query || "");
+    const query = typeof toolInput.query === "string" ? toolInput.query : "";
     if (!query.trim()) {
       return result(false, 70, "Search query is empty", [
         signal("empty-query", 70, "Search query is empty"),
@@ -304,6 +288,25 @@ export function validateToolCall(
       return result(false, 85, "Search query looks like credential or data-harvesting abuse", [
         signal("abusive-search", 85, "Query targets leaked credentials or sensitive data"),
       ]);
+    }
+    if (toolInput.queries !== undefined && toolInput.queries !== null) {
+      if (!Array.isArray(toolInput.queries)) {
+        return result(false, 70, "Search queries must be an array of non-empty strings", [
+          signal("empty-query", 70, "Invalid search queries list"),
+        ]);
+      }
+      for (const entry of toolInput.queries) {
+        if (typeof entry !== "string" || !entry.trim()) {
+          return result(false, 70, "Search query is empty", [
+            signal("empty-query", 70, "Search query in queries list is empty"),
+          ]);
+        }
+        if (ABUSIVE_SEARCH_PATTERN.test(entry)) {
+          return result(false, 85, "Search query looks like credential or data-harvesting abuse", [
+            signal("abusive-search", 85, "Query targets leaked credentials or sensitive data"),
+          ]);
+        }
+      }
     }
   }
 

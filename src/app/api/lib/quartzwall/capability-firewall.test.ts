@@ -46,3 +46,33 @@ test("still blocks unsafe document filenames", () => {
 
   assert.equal(verdict.allowed, false);
 });
+
+test("blocks abusive or empty queries inside web_search queries array", () => {
+  const abusive = validateToolCall(
+    "web_search",
+    { query: "security tips", queries: ["ext:sql password dump site:pastebin.com"] },
+    "search"
+  );
+  assert.equal(abusive.allowed, false);
+  assert.equal(abusive.verdict, "BLOCKED");
+  assert.ok(abusive.signals.some((s) => s.label === "abusive-search"));
+
+  const emptyEntry = validateToolCall(
+    "web_search",
+    { query: "security tips", queries: ["valid query", "   "] },
+    "search"
+  );
+  assert.equal(emptyEntry.allowed, false);
+  assert.ok(emptyEntry.signals.some((s) => s.label === "empty-query"));
+
+  const valid = validateToolCall(
+    "web_search",
+    {
+      query: "Next.js release notes",
+      queries: ["Next.js 16 changelog", "Next.js route handlers", "React 19 features"],
+    },
+    "search"
+  );
+  assert.equal(valid.allowed, true);
+  assert.equal(valid.verdict, "SAFE");
+});
