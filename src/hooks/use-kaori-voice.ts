@@ -3,16 +3,36 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Emotion } from "@/animation/ExpressionController";
 import { sanitizeTextForSpeech, splitTextForSpeechChunks } from "@/app/api/lib/tts-sanitize";
+import {
+  buildTtsRequestBody,
+  computePrefetchDelayMs,
+  formatTtsErrorMessage,
+  isAbortError,
+  parseRetryAfterSec,
+  shouldAbortTtsQueue,
+  shouldRetryTtsError,
+  sleepWithAbort,
+  TRANSIENT_RETRY_DELAY_MS,
+  TtsRequestError,
+  VOICE_SPEECH_CHUNK_CHARS,
+  VOICE_SPEECH_MAX_CHUNKS,
+} from "./use-kaori-voice-helpers";
+import {
+  type CachedVoiceChunk,
+  computeVoiceCacheKey,
+  deleteCachedVoiceEntry,
+  getCachedVoiceEntry,
+  getL1CacheEntry,
+  setCachedVoiceEntry,
+  setL1CacheEntry,
+  touchCachedVoiceEntry,
+} from "@/lib/voice-cache";
+
+export { TtsRequestError };
 
 type SpeakOptions = {
   voice?: string;
   expressive?: boolean;
-};
-
-type CachedVoiceChunk = {
-  buffer: ArrayBuffer;
-  contentType: string;
-  emotion: Emotion;
 };
 
 type CachedVoiceEntry = {
@@ -20,7 +40,7 @@ type CachedVoiceEntry = {
   chunks: CachedVoiceChunk[];
 };
 
-const MAX_VOICE_CACHE_ENTRIES = 10;
+const MAX_L1_VOICE_CACHE_ENTRIES = 10;
 
 const VALID_EMOTIONS = new Set<Emotion>([
   "idle",
@@ -62,9 +82,17 @@ export function useKaoriVoice() {
   const frameRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const activeIdRef = useRef<string | null>(null);
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cacheRef = useRef<Map<string, CachedVoiceEntry>>(new Map());
 
   const clearError = useCallback(() => setError(null), []);
+
+  const clearPrefetchTimer = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
 
   /**
    * Call synchronously inside a user click (Listen) so Chrome/Edge/Safari allow
@@ -108,6 +136,7 @@ export function useKaoriVoice() {
       audioRef.current.pause();
       audioRef.current.onended = null;
       audioRef.current.onerror = null;
+      audioRef.current.onloadedmetadata = null;
       audioRef.current = null;
     }
     if (objectUrlRef.current) {
@@ -119,6 +148,7 @@ export function useKaoriVoice() {
 
   const stop = useCallback(() => {
     activeIdRef.current = null;
+    clearPrefetchTimer();
 
     if (abortRef.current) {
       abortRef.current.abort();
@@ -129,7 +159,7 @@ export function useKaoriVoice() {
     setPlayingMessageId(null);
     setLoadingMessageId(null);
     setSpeakingEmotion("idle");
-  }, [stopPlaybackNodes]);
+  }, [clearPrefetchTimer, stopPlaybackNodes]);
 
   useEffect(() => {
     return () => {
@@ -150,12 +180,7 @@ export function useKaoriVoice() {
           "Content-Type": "application/json",
           "X-Requested-With": "XMLHttpRequest",
         },
-        body: JSON.stringify({
-          text,
-          voice: options.voice || "Kaori",
-          expressive: Boolean(options.expressive),
-          isContinuation,
-        }),
+        body: JSON.stringify(buildTtsRequestBody(text, options, isContinuation)),
         signal,
       };
 
@@ -174,7 +199,12 @@ export function useKaoriVoice() {
 
       if (!res.ok) {
         const errPayload = await res.json().catch(() => ({}));
-        throw new Error(errPayload.error || `TTS request failed (${res.status})`);
+        const message =
+          errPayload && typeof errPayload.error === "string" && errPayload.error.trim()
+            ? errPayload.error.trim()
+            : `TTS request failed (${res.status})`;
+        const retryAfterSec = parseRetryAfterSec(errPayload, res.headers.get("retry-after"));
+        throw new TtsRequestError(message, res.status, retryAfterSec);
       }
 
       const contentType = res.headers.get("content-type") || "audio/wav";
@@ -190,7 +220,8 @@ export function useKaoriVoice() {
       messageId: string,
       arrayBuffer: ArrayBuffer,
       contentType: string,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      onSchedulePrefetch?: (durationSec: number | null, elapsedMs?: number) => void
     ): Promise<void> => {
       if (signal?.aborted) return;
 
@@ -229,17 +260,35 @@ export function useKaoriVoice() {
             };
             frameRef.current = requestAnimationFrame(tick);
 
-            source.onended = () => {
+            let settled = false;
+            const cleanupAndResolve = () => {
+              if (settled) return;
+              settled = true;
+              signal?.removeEventListener("abort", onAbort);
               stopPlaybackNodes();
               resolve();
             };
+
+            const onAbort = () => {
+              cleanupAndResolve();
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+
+            source.onended = cleanupAndResolve;
+            onSchedulePrefetch?.(
+              Number.isFinite(decoded.duration) && decoded.duration > 0 ? decoded.duration : null,
+              0
+            );
             source.start(0);
           });
           return;
         } catch {
+          if (signal?.aborted) return;
           // Fall back to direct HTMLAudioElement below
         }
       }
+
+      if (signal?.aborted) return;
 
       const blob = new Blob([arrayBuffer], { type: contentType });
       const objectUrl = URL.createObjectURL(blob);
@@ -262,18 +311,62 @@ export function useKaoriVoice() {
       frameRef.current = requestAnimationFrame(tickFallback);
 
       await new Promise<void>((resolve, reject) => {
-        audio.onended = () => {
+        let settled = false;
+        let playbackStartedAtMs: number | null = null;
+
+        const cleanup = () => {
+          signal?.removeEventListener("abort", onAbort);
           stopPlaybackNodes();
+        };
+
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           resolve();
         };
+
+        signal?.addEventListener("abort", onAbort, { once: true });
+
+        audio.onloadedmetadata = () => {
+          if (settled || playbackStartedAtMs === null) return;
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            onSchedulePrefetch?.(
+              audio.duration,
+              Math.max(0, performance.now() - playbackStartedAtMs)
+            );
+          }
+        };
+
+        audio.onended = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+
         audio.onerror = () => {
-          stopPlaybackNodes();
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(new Error("Browser could not decode the TTS audio stream."));
         };
-        audio.play().catch((err) => {
-          stopPlaybackNodes();
-          reject(err);
-        });
+
+        audio
+          .play()
+          .then(() => {
+            if (settled || signal?.aborted) return;
+            playbackStartedAtMs = performance.now();
+            const durationSec =
+              Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null;
+            onSchedulePrefetch?.(durationSec, 0);
+          })
+          .catch((err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          });
       });
     },
     [stopPlaybackNodes]
@@ -289,6 +382,23 @@ export function useKaoriVoice() {
       }
 
       stop();
+
+      const sanitized = sanitizeTextForSpeech(text);
+      if (!sanitized) {
+        stop();
+        return;
+      }
+
+      const speechChunks = splitTextForSpeechChunks(
+        sanitized,
+        VOICE_SPEECH_CHUNK_CHARS,
+        VOICE_SPEECH_MAX_CHUNKS
+      );
+      if (speechChunks.length === 0) {
+        stop();
+        return;
+      }
+
       unlockAudio();
       activeIdRef.current = messageId;
       setError(null);
@@ -296,115 +406,187 @@ export function useKaoriVoice() {
       const controller = new AbortController();
       abortRef.current = controller;
 
-      const cached = cacheRef.current.get(messageId);
-      if (cached && cached.text === text) {
-        // Refresh LRU order and replay every chunk seamlessly without hitting /api/tts again
-        cacheRef.current.delete(messageId);
-        cacheRef.current.set(messageId, cached);
+      const cacheKey = computeVoiceCacheKey(sanitized, options.voice, options.expressive);
+
+      const playCachedChunks = async (chunks: CachedVoiceChunk[]): Promise<boolean> => {
         try {
-          for (const chunk of cached.chunks) {
-            if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+          for (const chunk of chunks) {
+            if (controller.signal.aborted || activeIdRef.current !== messageId) return true;
             setSpeakingEmotion(chunk.emotion);
             await playAudioBuffer(messageId, chunk.buffer, chunk.contentType, controller.signal);
           }
           if (activeIdRef.current === messageId) {
             stop();
           }
-          return;
+          return true;
         } catch (err) {
-          if ((err as Error).name === "AbortError") return;
-          cacheRef.current.delete(messageId);
+          if (isAbortError(err)) return true;
+          if (err instanceof Error && err.name === "NotAllowedError") {
+            throw err;
+          }
+          return false;
         }
-      }
-
-      const sanitized = sanitizeTextForSpeech(text);
-      // Short sentence-boundary chunks reduce provider truncation risk. Keep all
-      // chunks in the queue so a long reply is never silently cut off.
-      const speechChunks = splitTextForSpeechChunks(sanitized || text, 850, 12);
-      if (speechChunks.length === 0) {
-        stop();
-        return;
-      }
-
-      setLoadingMessageId(messageId);
-
-      type SafeFetchOutcome =
-        | { ok: true; chunk: CachedVoiceChunk }
-        | { ok: false; err: unknown };
-
-      const startChunkFetch = (chunkText: string, isContinuation: boolean): Promise<SafeFetchOutcome> =>
-        fetchTtsAudio(chunkText, options, isContinuation, controller.signal).then(
-          (chunk) => ({ ok: true as const, chunk }),
-          (err) => ({ ok: false as const, err })
-        );
+      };
 
       try {
+        const l1Cached = getL1CacheEntry(cacheRef.current, cacheKey);
+        if (l1Cached && l1Cached.text === sanitized) {
+          void touchCachedVoiceEntry(cacheKey);
+          const handled = await playCachedChunks(l1Cached.chunks);
+          if (handled) return;
+          cacheRef.current.delete(cacheKey);
+          void deleteCachedVoiceEntry(cacheKey);
+        }
+
+        setLoadingMessageId(messageId);
+
+        const l2Entry = await getCachedVoiceEntry(cacheKey);
+        if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+
+        if (l2Entry && l2Entry.chunks.length > 0) {
+          setL1CacheEntry(
+            cacheRef.current,
+            cacheKey,
+            { text: sanitized, chunks: l2Entry.chunks },
+            MAX_L1_VOICE_CACHE_ENTRIES
+          );
+          const handled = await playCachedChunks(l2Entry.chunks);
+          if (handled) return;
+          cacheRef.current.delete(cacheKey);
+          void deleteCachedVoiceEntry(cacheKey);
+        }
+
+        type SafeFetchOutcome =
+          | { ok: true; chunk: CachedVoiceChunk }
+          | { ok: false; err: unknown };
+
+        const startChunkFetch = (chunkIndex: number): Promise<SafeFetchOutcome> =>
+          fetchTtsAudio(
+            speechChunks[chunkIndex],
+            options,
+            chunkIndex > 0,
+            controller.signal
+          ).then(
+            (chunk) => ({ ok: true as const, chunk }),
+            (err) => ({ ok: false as const, err })
+          );
+
         const fetchedChunks: CachedVoiceChunk[] = [];
         let skippedChunk = false;
-        let pendingFetch: Promise<SafeFetchOutcome> | null = startChunkFetch(speechChunks[0], false);
+        let consecutiveFailures = 0;
+        const pendingFetchRef: {
+          current: { index: number; promise: Promise<SafeFetchOutcome> } | null;
+        } = { current: null };
 
         for (let i = 0; i < speechChunks.length; i++) {
-          if (controller.signal.aborted || activeIdRef.current !== messageId || !pendingFetch) return;
-          if (i > 0) setLoadingMessageId(messageId);
-
-          let outcome = await pendingFetch;
-          if (!outcome.ok) {
-            // Continuations are cheap and occasionally fail transiently. Retry
-            // the individual section once instead of ending the whole message.
-            outcome = await startChunkFetch(speechChunks[i], true);
-          }
-          if (!outcome.ok) {
-            skippedChunk = true;
-            setError("A short part of this message could not be voiced; continuing with the rest.");
-            pendingFetch =
-              i + 1 < speechChunks.length
-                ? startChunkFetch(speechChunks[i + 1], true)
-                : null;
-            continue;
-          }
           if (controller.signal.aborted || activeIdRef.current !== messageId) return;
 
+          setLoadingMessageId(messageId);
+          let outcome: SafeFetchOutcome;
+          if (pendingFetchRef.current && pendingFetchRef.current.index === i) {
+            outcome = await pendingFetchRef.current.promise;
+            pendingFetchRef.current = null;
+          } else {
+            outcome = await startChunkFetch(i);
+          }
+
+          if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+
+          if (!outcome.ok && shouldRetryTtsError(outcome.err)) {
+            await sleepWithAbort(TRANSIENT_RETRY_DELAY_MS, controller.signal);
+            if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+            outcome = await startChunkFetch(i);
+            if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+          }
+
+          if (!outcome.ok) {
+            if (isAbortError(outcome.err)) return;
+
+            consecutiveFailures += 1;
+            if (shouldAbortTtsQueue(outcome.err, { chunkIndex: i, consecutiveFailures })) {
+              clearPrefetchTimer();
+              setError(formatTtsErrorMessage(outcome.err));
+              stop();
+              return;
+            }
+
+            skippedChunk = true;
+            setError("A short part of this message could not be voiced; continuing with the rest.");
+            pendingFetchRef.current = null;
+            continue;
+          }
+
+          consecutiveFailures = 0;
           const currentChunk = outcome.chunk;
           fetchedChunks.push(currentChunk);
 
-          // Pre-fetch next chunk while current audio plays for gapless multi-paragraph playback
-          pendingFetch =
-            i + 1 < speechChunks.length
-              ? startChunkFetch(speechChunks[i + 1], true)
-              : null;
+          let prefetchStartedForNext = false;
+          const scheduleNextPrefetch = (durationSec: number | null, elapsedMs = 0) => {
+            if (prefetchStartedForNext) return;
+            if (i + 1 >= speechChunks.length) return;
+            if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+
+            const delayMs = Math.max(0, computePrefetchDelayMs(durationSec) - elapsedMs);
+            clearPrefetchTimer();
+            if (delayMs === 0) {
+              prefetchStartedForNext = true;
+              pendingFetchRef.current = {
+                index: i + 1,
+                promise: startChunkFetch(i + 1),
+              };
+              return;
+            }
+
+            prefetchTimerRef.current = setTimeout(() => {
+              prefetchTimerRef.current = null;
+              if (prefetchStartedForNext) return;
+              if (controller.signal.aborted || activeIdRef.current !== messageId) return;
+              prefetchStartedForNext = true;
+              pendingFetchRef.current = {
+                index: i + 1,
+                promise: startChunkFetch(i + 1),
+              };
+            }, delayMs);
+          };
 
           setSpeakingEmotion(currentChunk.emotion);
-          await playAudioBuffer(messageId, currentChunk.buffer, currentChunk.contentType, controller.signal);
+          try {
+            await playAudioBuffer(
+              messageId,
+              currentChunk.buffer,
+              currentChunk.contentType,
+              controller.signal,
+              i + 1 < speechChunks.length ? scheduleNextPrefetch : undefined
+            );
+          } finally {
+            clearPrefetchTimer();
+          }
         }
 
         if (controller.signal.aborted || activeIdRef.current !== messageId) return;
 
         // A partial queue must not replace a previously complete cached entry;
         // otherwise replay would silently omit the failed section.
-        if (!skippedChunk) {
-          if (cacheRef.current.size >= MAX_VOICE_CACHE_ENTRIES) {
-            const oldestKey = cacheRef.current.keys().next().value;
-            if (oldestKey) cacheRef.current.delete(oldestKey);
-          }
-          cacheRef.current.set(messageId, { text, chunks: fetchedChunks });
+        if (!skippedChunk && fetchedChunks.length > 0) {
+          setL1CacheEntry(
+            cacheRef.current,
+            cacheKey,
+            { text: sanitized, chunks: fetchedChunks },
+            MAX_L1_VOICE_CACHE_ENTRIES
+          );
+          void setCachedVoiceEntry(cacheKey, fetchedChunks, { messageId });
         }
 
         if (activeIdRef.current === messageId) {
           stop();
         }
       } catch (err) {
-        if ((err as Error).name === "AbortError") return;
-        const msg =
-          (err as Error).name === "NotAllowedError"
-            ? "Browser blocked autoplay — click Listen on the message to start Kaori's voice."
-            : err instanceof Error
-            ? err.message
-            : "Unable to play Kaori's voice";
-        setError(msg);
+        if (isAbortError(err)) return;
+        setError(formatTtsErrorMessage(err));
         stop();
       }
     },
-    [fetchTtsAudio, playAudioBuffer, stop, unlockAudio]
+    [clearPrefetchTimer, fetchTtsAudio, playAudioBuffer, stop, unlockAudio]
   );
 
   return {
