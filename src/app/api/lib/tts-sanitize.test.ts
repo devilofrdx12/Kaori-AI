@@ -128,3 +128,98 @@ test("preserves full multi-paragraph replies, list items, and tables and chunks 
   assert.ok(chunks.every((c) => c.length <= 1120));
   assert.equal(chunks.join(" ").replace(/\s+/g, " "), sanitized);
 });
+
+test("uses 1600-char default chunks and never silently drops trailing text past maxChunks", () => {
+  const underDefault = "This sentence stays neatly within a single default TTS chunk. ".repeat(24).trim();
+  assert.ok(underDefault.length > 1350 && underDefault.length <= 1600);
+  assert.deepEqual(splitTextForSpeechChunks(underDefault), [underDefault]);
+
+  const body = "Each sentence adds careful detail about streaming buffers, audio decoders, and playback timing. ".repeat(75);
+  const fullReply = `${body}Final closing sentence must never be dropped.`;
+  assert.ok(fullReply.length > 7000 && fullReply.length <= 8000);
+
+  const boundedChunks = splitTextForSpeechChunks(fullReply, 900, 6);
+  assert.ok(boundedChunks.length <= 6, `Expected <= 6 chunks, got ${boundedChunks.length}`);
+  assert.equal(boundedChunks.join(" ").replace(/\s+/g, " "), fullReply);
+  assert.ok(boundedChunks[boundedChunks.length - 1].endsWith("Final closing sentence must never be dropped."));
+
+  const defaultMaxChunks = splitTextForSpeechChunks(fullReply, 900);
+  assert.ok(defaultMaxChunks.length <= 8, `Expected <= 8 chunks, got ${defaultMaxChunks.length}`);
+  assert.equal(defaultMaxChunks.join(" ").replace(/\s+/g, " "), fullReply);
+});
+
+test("uses concise 2-4 word emotion styles without slowing shy or sad pacing", () => {
+  const emotions = [
+    "Yosh! We fixed it!",
+    "Glad that worked!",
+    "Hehe~ thanks!",
+    "Ganbatte! You got this.",
+    "Hmm, let's check the root cause.",
+    "I'm sorry about that.",
+    "The server started cleanly.",
+  ];
+
+  for (const sample of emotions) {
+    const { style } = resolveSpeechEmotion(sample);
+    const words = style.trim().split(/\s+/);
+    assert.ok(words.length >= 2 && words.length <= 4, `Expected 2-4 word style for "${sample}", got "${style}"`);
+    assert.ok(!/slower|unhurried/i.test(style), `Style "${style}" should not inject artificial slow pacing`);
+  }
+});
+
+test("merges consecutive same-emotion beats while preserving distinct multi-beat splits", () => {
+  const sameThinking = [
+    "Hmm, let's check the root cause in the router.",
+    "Step by step we can verify the architecture first.",
+    "There is a small trade-off in the cache layer.",
+    "Naruhodo, that explains the retry behavior clearly.",
+  ].join(" ");
+
+  const thinkingResolved = resolveSpeechEmotion(sameThinking);
+  assert.equal(thinkingResolved.emotion, "thinking");
+  assert.equal(thinkingResolved.beats.length, 1, "Same-emotion sentences under 750 chars should merge into 1 beat");
+  assert.ok(thinkingResolved.scriptWithCues.includes("なるほど"));
+
+  const uniformNeutral = [
+    "First we load the configuration from disk.",
+    "Next we validate the incoming request payload.",
+    "Then we forward the audio stream to the browser.",
+    "Finally we store the synthesized buffer for replay.",
+  ].join(" ");
+
+  const neutralResolved = resolveSpeechEmotion(uniformNeutral);
+  assert.equal(neutralResolved.emotion, "idle");
+  assert.equal(neutralResolved.beats.length, 1, "Uniform neutral sentences should merge instead of emitting 3+ annotations");
+
+  const longSameBody =
+    "The streaming pipeline reads each sentence cleanly and updates the active buffer state in order. ".repeat(11).trim();
+  const longResolved = resolveSpeechEmotion(longSameBody);
+  assert.ok(longResolved.beats.length <= 2, `Expected <= 2 merged beats for ~1000-char uniform body, got ${longResolved.beats.length}`);
+});
+
+test("resolveSpeechEmotion continuation mode suppresses Beat 1 laugh hook and caps beats to <= 2", () => {
+  const excitedHook = "Awesome! We fixed the latency spike today!";
+  const initial = resolveSpeechEmotion(excitedHook);
+  const continuation = resolveSpeechEmotion(excitedHook, { isContinuation: true });
+
+  assert.equal(initial.emotion, "excited");
+  assert.ok(initial.beats[0].text.endsWith("<laugh>"), "Initial excited Beat 1 should keep the <laugh> hook");
+  assert.ok(!continuation.beats[0].text.includes("<laugh>"), "Continuation Beat 1 must suppress auto <laugh> hook");
+  assert.equal(continuation.beats[0].text, excitedHook);
+
+  const longUniformContinuation =
+    "Each chunk continues smoothly with clear phrasing and steady pacing across the remaining paragraphs. ".repeat(14).trim();
+  const uniformContResolved = resolveSpeechEmotion(longUniformContinuation, { isContinuation: true });
+  assert.equal(uniformContResolved.beats.length, 1, "Uniform continuation chunk should consolidate into a single beat");
+
+  const mixedContinuation = [
+    "Ehh?! That second benchmark is even faster!",
+    "Honestly the shared buffer eliminates extra allocations completely.",
+    "Let's check the root cause in the profiler architecture step by step.",
+    "Hehe~ you're really making this fly now!",
+  ].join(" ");
+  const mixedContResolved = resolveSpeechEmotion(mixedContinuation, { isContinuation: true });
+  assert.ok(mixedContResolved.beats.length <= 2, `Expected <= 2 beats on continuation, got ${mixedContResolved.beats.length}`);
+  assert.ok(mixedContResolved.scriptWithCues.includes("えっ?!"));
+  assert.ok(mixedContResolved.scriptWithCues.includes("<laugh>"));
+});

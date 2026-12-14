@@ -1,5 +1,7 @@
 const MAX_SPEECH_CHARS = 8000;
-const DEFAULT_SPEECH_CHUNK_CHARS = 1350;
+const DEFAULT_SPEECH_CHUNK_CHARS = 1600;
+const MAX_BEAT_BODY_CHARS = 600;
+const MAX_MERGED_BEAT_CHARS = 750;
 
 export type SpeechEmotion =
   | "idle"
@@ -25,13 +27,13 @@ const SECRET_TOKEN_RE =
 // Keep style concise and purely situational per Gemini 3.8 TTS prompting best practices:
 // voice identity comes from Voice Design / prebuilt voice, while style steers beat-by-beat delivery.
 const EMOTION_STYLES: Record<SpeechEmotion, string> = {
-  excited: "bright, playful, excited smile, animated inflection",
-  happy: "warm, bubbly, upbeat conversational smile",
-  shy: "soft, hushed, slightly flustered, slower intimate unhurried warmth",
-  caring: "soft, close, unhurried tender reassurance with gentle warmth",
-  thinking: "curious, animated, thinking aloud conversationally",
-  sad: "soft, gentle, sympathetic tone, slower pace",
-  idle: "soft, warm, unhurried conversational closeness",
+  excited: "bright, playful, excited",
+  happy: "warm, upbeat, cheerful",
+  shy: "soft, hushed, flustered",
+  caring: "soft, gentle, reassuring",
+  thinking: "curious, thinking aloud",
+  sad: "soft, gentle, sympathetic",
+  idle: "warm, natural, relaxed",
 };
 
 /**
@@ -102,25 +104,7 @@ export function sanitizeTextForSpeech(raw: string, maxChars = MAX_SPEECH_CHARS):
   return (lastSpace > 0 ? sliced.slice(0, lastSpace) : sliced).trim();
 }
 
-/**
- * Splits sanitized speech text along sentence/clause boundaries into playback chunks
- * so long multi-paragraph replies play sequentially in full without cutting off mid-thought.
- */
-export function splitTextForSpeechChunks(
-  cleanSpeechText: string,
-  maxChunkChars = DEFAULT_SPEECH_CHUNK_CHARS,
-  maxChunks = 8
-): string[] {
-  const normalized = cleanSpeechText.replace(/\s+/g, " ").trim();
-  if (!normalized) return [];
-  if (normalized.length <= maxChunkChars) return [normalized];
-
-  const sentenceTokens =
-    normalized
-      .match(/[^.!?~]+(?:[.!?~]+(?:\s+|$)|$)/g)
-      ?.map((s) => s.trim())
-      .filter(Boolean) || [normalized];
-
+function packSentenceTokens(sentenceTokens: string[], maxChunkChars: number): string[] {
   const expandedTokens: string[] = [];
   for (const token of sentenceTokens) {
     if (token.length <= maxChunkChars) {
@@ -162,7 +146,61 @@ export function splitTextForSpeechChunks(
     }
   }
 
-  return chunks.slice(0, maxChunks);
+  return chunks;
+}
+
+/**
+ * Splits sanitized speech text along sentence/clause boundaries into playback chunks
+ * so long multi-paragraph replies play sequentially in full without cutting off mid-thought.
+ */
+export function splitTextForSpeechChunks(
+  cleanSpeechText: string,
+  maxChunkChars = DEFAULT_SPEECH_CHUNK_CHARS,
+  maxChunks = 8
+): string[] {
+  const normalized = cleanSpeechText.replace(/\s+/g, " ").trim();
+  if (!normalized) return [];
+
+  const safeMaxChunkChars =
+    Number.isFinite(maxChunkChars) && maxChunkChars > 0
+      ? Math.floor(maxChunkChars)
+      : DEFAULT_SPEECH_CHUNK_CHARS;
+  const safeMaxChunks =
+    Number.isFinite(maxChunks) && maxChunks > 0 ? Math.floor(maxChunks) : 1;
+
+  if (normalized.length <= safeMaxChunkChars || safeMaxChunks === 1) {
+    return [normalized];
+  }
+
+  const sentenceTokens =
+    normalized
+      .match(/[^.!?~]+(?:[.!?~]+(?:\s+|$)|$)/g)
+      ?.map((s) => s.trim())
+      .filter(Boolean) || [normalized];
+
+  const initialChunks = packSentenceTokens(sentenceTokens, safeMaxChunkChars);
+  if (initialChunks.length <= safeMaxChunks) {
+    return initialChunks;
+  }
+
+  // Never silently drop trailing text when chunks exceed maxChunks:
+  // find the smallest chunk budget that packs all text into <= maxChunks chunks.
+  let lo = Math.max(safeMaxChunkChars + 1, Math.ceil(normalized.length / safeMaxChunks));
+  let hi = normalized.length;
+  let best: string[] = [normalized];
+
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = packSentenceTokens(sentenceTokens, mid);
+    if (candidate.length <= safeMaxChunks) {
+      best = candidate;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  return best;
 }
 
 const ROMAJI_TO_KANA: Array<[RegExp, string]> = [
@@ -287,7 +325,7 @@ function splitIntoSpeechBeats(cleanSpeechText: string): string[] {
     const sentence = rawSentences[i];
     if (!currentChunk) {
       currentChunk = sentence;
-    } else if (currentChunk.length + 1 + sentence.length <= 360) {
+    } else if (currentChunk.length + 1 + sentence.length <= MAX_BEAT_BODY_CHARS) {
       currentChunk = `${currentChunk} ${sentence}`;
     } else {
       beats.push(currentChunk);
@@ -313,7 +351,7 @@ function splitIntoSpeechBeats(cleanSpeechText: string): string[] {
 function formatBeatWithCues(
   beatText: string,
   emotion: SpeechEmotion,
-  options: { isFirst: boolean; isMiddle: boolean; maxCues?: number }
+  options: { isFirst: boolean; isMiddle: boolean; isContinuation?: boolean; maxCues?: number }
 ): SpeechBeat {
   let cueCount = 0;
   const maxCues = options.maxCues ?? 3;
@@ -369,7 +407,14 @@ function formatBeatWithCues(
       cueCount += 1;
       return "Hmm <breath> ";
     });
-  } else if (emotion === "excited" && cueCount === 0 && options.isFirst && text.length <= 240 && text.split(/\s+/).length >= 3) {
+  } else if (
+    emotion === "excited" &&
+    cueCount === 0 &&
+    options.isFirst &&
+    !options.isContinuation &&
+    text.length <= 240 &&
+    text.split(/\s+/).length >= 3
+  ) {
     text = `${text} <laugh>`;
     cueCount += 1;
   }
@@ -378,7 +423,7 @@ function formatBeatWithCues(
 
   let style = EMOTION_STYLES[emotion];
   if (options.isMiddle && (emotion === "idle" || emotion === "happy")) {
-    style = "animated, lively, friendly conversational rhythm";
+    style = "animated, lively, friendly";
   }
 
   return {
@@ -388,30 +433,97 @@ function formatBeatWithCues(
   };
 }
 
+function mergeSpeechBeats(formattedBeats: SpeechBeat[], isContinuation: boolean): SpeechBeat[] {
+  const maxMergedChars = isContinuation ? MAX_SPEECH_CHARS : MAX_MERGED_BEAT_CHARS;
+  const beats: SpeechBeat[] = [];
+
+  for (const beat of formattedBeats) {
+    const prev = beats[beats.length - 1];
+    if (
+      prev &&
+      prev.emotion === beat.emotion &&
+      prev.style === beat.style &&
+      prev.text.length + 1 + beat.text.length <= maxMergedChars
+    ) {
+      prev.text = `${prev.text} ${beat.text}`;
+    } else {
+      beats.push({ ...beat });
+    }
+  }
+
+  if (isContinuation) {
+    while (beats.length > 2) {
+      let mergeIdx = -1;
+      for (let i = 0; i < beats.length - 1; i++) {
+        if (beats[i].emotion === beats[i + 1].emotion) {
+          mergeIdx = i;
+          break;
+        }
+      }
+      if (mergeIdx === -1) {
+        let bestLen = Infinity;
+        for (let i = 0; i < beats.length - 1; i++) {
+          const combinedLen = beats[i].text.length + 1 + beats[i + 1].text.length;
+          if (combinedLen < bestLen) {
+            bestLen = combinedLen;
+            mergeIdx = i;
+          }
+        }
+      }
+      const left = beats[mergeIdx];
+      const right = beats[mergeIdx + 1];
+      const dominant = right.text.length > left.text.length ? right : left;
+      beats.splice(mergeIdx, 2, {
+        text: `${left.text} ${right.text}`,
+        emotion: dominant.emotion,
+        style: dominant.style,
+      });
+    }
+  }
+
+  return beats;
+}
+
 /**
  * Infers Kaori's vocal emotion from sanitized speech text, splits multi-sentence
  * responses into expressive delivery beats, and adds bounded Gemini 3.8 TTS vocal tags
  * without injecting meta-instructions into the transcript.
  */
-export function resolveSpeechEmotion(cleanSpeechText: string): {
+export function resolveSpeechEmotion(
+  cleanSpeechText: string,
+  options?: { isContinuation?: boolean }
+): {
   emotion: SpeechEmotion;
   style: string;
   scriptWithCues: string;
   plainScript: string;
   beats: SpeechBeat[];
 } {
+  const isContinuation = Boolean(options?.isContinuation);
   const emotion = classifyEmotion(cleanSpeechText);
   const rawBeats = splitIntoSpeechBeats(cleanSpeechText);
-  const beats = rawBeats.map((rawBeat, index) => {
+
+  const beatEmotions = rawBeats.map((rawBeat, index) => {
     const beatEmotion = rawBeats.length === 1 ? emotion : classifyEmotion(rawBeat);
-    const resolvedBeatEmotion =
-      rawBeats.length > 1 && index === 0 && beatEmotion === "idle" ? emotion : beatEmotion;
-    return formatBeatWithCues(rawBeat, resolvedBeatEmotion, {
-      isFirst: index === 0,
-      isMiddle: rawBeats.length >= 3 && index > 0 && index < rawBeats.length - 1,
-      maxCues: rawBeats.length === 1 ? 3 : 2,
-    });
+    return rawBeats.length > 1 && index === 0 && beatEmotion === "idle" ? emotion : beatEmotion;
   });
+  const hasDistinctEmotions = new Set(beatEmotions).size >= 2;
+
+  const formattedBeats = rawBeats.map((rawBeat, index) =>
+    formatBeatWithCues(rawBeat, beatEmotions[index], {
+      isFirst: index === 0,
+      isMiddle:
+        !isContinuation &&
+        hasDistinctEmotions &&
+        rawBeats.length >= 3 &&
+        index > 0 &&
+        index < rawBeats.length - 1,
+      isContinuation,
+      maxCues: rawBeats.length === 1 ? 3 : 2,
+    })
+  );
+
+  const beats = mergeSpeechBeats(formattedBeats, isContinuation);
 
   const scriptWithCues = beats
     .map((b) => b.text)
