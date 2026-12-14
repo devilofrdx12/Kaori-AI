@@ -276,6 +276,6 @@ export function validateUploadFiles(files: unknown): ValidatedUploadFile[] {
       throw new Error("Combined upload is too large");
     }
 
-    return { name, type, data, detail };
+    return { name, type, data: base64Data, detail };
   });
 }

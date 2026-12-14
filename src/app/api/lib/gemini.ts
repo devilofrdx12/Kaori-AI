@@ -15,6 +15,7 @@ export async function streamGeminiChatCompletion({
   messages,
   system,
   tools,
+  toolChoice,
   maxTokens = 8192,
   thinkingCap,
   signal,
@@ -23,6 +24,7 @@ export async function streamGeminiChatCompletion({
   messages: KaoriMessage[];
   system?: string;
   tools?: KaoriTool[];
+  toolChoice?: "auto" | "none";
   maxTokens?: number;
   thinkingCap?: ThinkingCap;
   signal?: AbortSignal;
@@ -35,8 +37,11 @@ export async function streamGeminiChatCompletion({
     ? "gemini-flash-lite-latest"
     : model;
 
-  const extraBody: Record<string, unknown> | undefined = thinkingCap
-    ? { reasoning_effort: thinkingCap }
+  // Google gemini-4-hydrogen rejects reasoning_effort: "minimal" with HTTP 400;
+  // clamp "minimal" to "low" while preserving other valid thinking caps.
+  const normalizedThinkingCap = thinkingCap === "minimal" ? "low" : thinkingCap;
+  const extraBody: Record<string, unknown> | undefined = normalizedThinkingCap
+    ? { reasoning_effort: normalizedThinkingCap }
     : undefined;
 
   try {
@@ -47,24 +52,18 @@ export async function streamGeminiChatCompletion({
       messages,
       system,
       tools,
+      toolChoice,
       maxTokens,
       extraBody,
       signal,
     });
   } catch (err: any) {
-    // If the targeted model encounters a 503 high demand spike, seamlessly fall back
-    // to gemini-flash-lite-latest so the user's request always succeeds.
-    if (targetModel !== "gemini-flash-lite-latest" && /503|unavailable|high demand|overload/i.test(err?.message || "")) {
-      return await streamOpenAiCompatible({
-        apiUrl: GEMINI_API_URL,
-        apiKey,
-        model: "gemini-flash-lite-latest",
-        messages,
-        system,
-        tools,
-        maxTokens,
-        signal,
-      });
+    // Preserve model affinity and telemetry accuracy on overload/503 instead of
+    // silently switching models or dropping thinkingCap/billing attribution.
+    if (/503|unavailable|high demand|overload/i.test(err?.message || "")) {
+      throw new Error(
+        `The selected model (${model}) is temporarily unavailable (503). Your request was not switched to another model. Please retry shortly.`
+      );
     }
     throw err;
   }

@@ -29,6 +29,13 @@ test("Gemini 4 Hydrogen uses its free-tier Flash tracking rate ($0.0004/1K)", ()
   assert.ok(Math.abs(cost - 0.0004) < 0.0001, `Cost ${cost} should be ~$0.0004`);
 });
 
+test("Gemini Flash Lite / 3.5 Flash Lite / 3.7 Flash use Flash rate ($0.0004/1K) instead of fallback", () => {
+  for (const model of ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.7-flash"]) {
+    const cost = estimateChatCostUsd(model, 4000);
+    assert.ok(Math.abs(cost - 0.0004) < 0.00001, `Cost for ${model} was ${cost}, expected $0.0004`);
+  }
+});
+
 test("Nvidia models use the nvidia/ prefix rate ($0.001/1K)", () => {
   const cost = estimateChatCostUsd("nvidia/nemotron-3-ultra-550b-a55b", 4000);
   // 1000 tokens * $0.001/1K = $0.001
