@@ -245,10 +245,11 @@ export async function POST(req: NextRequest) {
   const isContinuation = body.isContinuation === true;
   const modelsToTry = getTtsModels({ isContinuation });
 
-  const { emotion, style, plainScript, beats } = resolveSpeechEmotion(speechText);
+  const { emotion, style, plainScript, beats } = resolveSpeechEmotion(speechText, {
+    isContinuation,
+  });
   const contentItems = buildTtsContentItems({
     expressive,
-    isContinuation,
     style,
     plainScript,
     beats,

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resolveSpeechEmotion } from "./tts-sanitize";
 import {
   buildInteractionsTtsBody,
   buildTtsContentItems,
@@ -188,48 +189,56 @@ test("extractRetryAfterFromErrorBody and resolveRetryAfterSeconds extract delays
   assert.equal(await resolveRetryAfterSeconds(bodyOnlyResp), 22);
 });
 
-test("buildTtsContentItems sends multi-beat for initial expressive and single concise item for continuations", () => {
-  const beats = [
-    { text: "Yosh! First beat.", style: "bright, excited" },
-    { text: "Middle explanation.", style: "animated, lively" },
-    { text: "Last beat.", style: "warm smile" },
-  ];
+test("buildTtsContentItems preserves bounded kana-rich beats for continuations and multi-beat for initial", () => {
+  const sampleScript =
+    "Ehh?! That worked on the first try! Honestly it makes total sense because cleanups prevent stale closures. Hehe~ daijoubu da yo~";
 
+  const initialResolved = resolveSpeechEmotion(sampleScript, { isContinuation: false });
   const initialItems = buildTtsContentItems({
     expressive: true,
-    isContinuation: false,
-    style: "warm, upbeat conversational smile",
-    plainScript: "Yosh! First beat. Middle explanation. Last beat.",
-    beats,
+    style: initialResolved.style,
+    plainScript: initialResolved.plainScript,
+    beats: initialResolved.beats,
   });
-  assert.equal(initialItems.length, 3);
+  assert.ok(initialItems.length >= 3);
   assert.deepEqual(initialItems[0], {
     type: "text",
-    text: "Yosh! First beat.",
-    annotations: [{ type: "speech_metadata", style: "bright, excited" }],
+    text: initialResolved.beats[0].text,
+    annotations: [{ type: "speech_metadata", style: initialResolved.beats[0].style }],
   });
 
+  const continuationResolved = resolveSpeechEmotion(sampleScript, { isContinuation: true });
   const continuationItems = buildTtsContentItems({
     expressive: true,
-    isContinuation: true,
-    style: "warm, upbeat conversational smile",
-    plainScript: "Continuation plain script.",
-    beats,
+    style: continuationResolved.style,
+    plainScript: continuationResolved.plainScript,
+    beats: continuationResolved.beats,
   });
-  assert.deepEqual(continuationItems, [
+  assert.ok(continuationItems.length >= 1 && continuationItems.length <= 2);
+  const combinedContinuationText = continuationItems.map((item) => item.text).join(" ");
+  assert.ok(combinedContinuationText.includes("えっ?!"));
+  assert.ok(combinedContinuationText.includes("大丈夫だよ〜"));
+  assert.ok(!combinedContinuationText.endsWith("<laugh>"));
+
+  const emptyBeatsFallback = buildTtsContentItems({
+    expressive: true,
+    style: "warm, upbeat smile",
+    plainScript: "Fallback plain script.",
+    beats: [],
+  });
+  assert.deepEqual(emptyBeatsFallback, [
     {
       type: "text",
-      text: "Continuation plain script.",
-      annotations: [{ type: "speech_metadata", style: "warm, upbeat conversational smile" }],
+      text: "Fallback plain script.",
+      annotations: [{ type: "speech_metadata", style: "warm, upbeat smile" }],
     },
   ]);
 
   const nonExpressiveItems = buildTtsContentItems({
     expressive: false,
-    isContinuation: false,
     style: "bright, excited",
     plainScript: "Plain neutral text.",
-    beats,
+    beats: initialResolved.beats,
   });
   assert.deepEqual(nonExpressiveItems, [
     {

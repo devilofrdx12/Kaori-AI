@@ -2,18 +2,18 @@ export const DEFAULT_PRIMARY_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 export const DEFAULT_FALLBACK_TTS_MODEL = "gemini-3.8-flash-tts";
 export const LEGACY_FALLBACK_TTS_MODEL = "gemini-2.5-flash-preview-tts";
 
-export const DEFAULT_TTS_MODELS = [
+const DEFAULT_TTS_MODELS = [
   DEFAULT_PRIMARY_TTS_MODEL,
   DEFAULT_FALLBACK_TTS_MODEL,
   LEGACY_FALLBACK_TTS_MODEL,
 ] as const;
 
-export const TTS_INPUT_COST_PER_1M_USD = 0.5;
-export const TTS_LITE_OUTPUT_COST_PER_1M_USD = 6.0;
-export const TTS_STANDARD_OUTPUT_COST_PER_1M_USD = 9.0;
-export const DEFAULT_TTS_COST_PER_1K_CHARS = 0.002;
+const TTS_INPUT_COST_PER_1M_USD = 0.5;
+const TTS_LITE_OUTPUT_COST_PER_1M_USD = 6.0;
+const TTS_STANDARD_OUTPUT_COST_PER_1M_USD = 9.0;
+const DEFAULT_TTS_COST_PER_1K_CHARS = 0.002;
 
-export type TtsModalityTokenBreakdown = Record<string, number>;
+type TtsModalityTokenBreakdown = Record<string, number>;
 
 export type TtsTokenUsage = {
   inputTokens: number;
@@ -23,7 +23,7 @@ export type TtsTokenUsage = {
   outputTokensByModality?: TtsModalityTokenBreakdown;
 };
 
-export type TtsSpeechAnnotation = {
+type TtsSpeechAnnotation = {
   type: "speech_metadata";
   style: string;
 };
@@ -38,7 +38,7 @@ export function isGemini38TtsModel(model: string): boolean {
   return model.startsWith("gemini-3.8-");
 }
 
-export function isFlashLiteTtsModel(model: string): boolean {
+function isFlashLiteTtsModel(model: string): boolean {
   return model.toLowerCase().includes("flash-lite");
 }
 
@@ -165,13 +165,12 @@ export async function resolveRetryAfterSeconds(
 }
 
 /**
- * Builds the `contentItems` payload for Interactions TTS.
- * Continuations always emit a single concise `plainScript` item using the
- * resolved overall `style` rather than multi-beat arrays.
+ * Builds the `contentItems` payload for Interactions TTS from the beats produced
+ * by `resolveSpeechEmotion(speechText, { isContinuation })`, preserving Japanese
+ * kana cues and bounded inline annotations for both initial and continuation chunks.
  */
 export function buildTtsContentItems(args: {
   expressive: boolean;
-  isContinuation: boolean;
   style: string;
   plainScript: string;
   beats: Array<{ text: string; style: string }>;
@@ -186,7 +185,7 @@ export function buildTtsContentItems(args: {
     ];
   }
 
-  if (args.isContinuation || args.beats.length === 0) {
+  if (args.beats.length === 0) {
     return [
       {
         type: "text",
