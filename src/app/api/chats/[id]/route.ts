@@ -12,6 +12,7 @@ import { decryptContent } from "../../lib/crypto";
 import { validateConversationTitle } from "../../lib/validation";
 import { logger } from "../../lib/logger";
 import { readJsonBodyWithLimit, RequestBodyError } from "../../lib/request-body";
+import { extractThinkingAndContent, parseStoredMessageContent } from "../../lib/chat-helpers";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -64,68 +65,62 @@ export async function GET(_req: NextRequest, { params }: Params) {
       const m = rawMessages[i];
       let content = m.content;
       let thinking: string | undefined = undefined;
-      let toolResults = undefined;
+      let toolResults: Array<{ toolName: string; result: unknown }> | undefined;
       let skip = false;
 
-      try {
-        if (content.trim().startsWith("[")) {
-          const parsed = JSON.parse(content);
-          if (Array.isArray(parsed)) {
-            if (m.role === "assistant") {
-              const textBlocks = parsed.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
-              content = textBlocks;
+      const parsedResult = parseStoredMessageContent(m.role, m.content, m.tool_use_id);
+      if (parsedResult.isStructuredBlocks) {
+        if (m.role === "assistant") {
+          const blocks = parsedResult.blocks;
+          content = blocks
+            .filter((b) => b.type === "text" && typeof b.text === "string")
+            .map((b) => b.text as string)
+            .join("\n");
 
-              const thinkingBlock = parsed.find((b: any) => b.type === "thinking");
-              if (thinkingBlock && typeof thinkingBlock.text === "string") {
-                thinking = thinkingBlock.text;
-              }
+          const thinkingParts = blocks
+            .filter((b) => b.type === "thinking" && typeof b.text === "string")
+            .map((b) => (b.text as string).trim())
+            .filter(Boolean);
+          if (thinkingParts.length > 0) {
+            thinking = thinkingParts.join("\n\n");
+          }
 
-              const toolUseBlocks = parsed.filter((b: any) => b.type === "tool_use");
-              const toolMap = new Map(toolUseBlocks.map((b: any) => [b.id, b.name]));
+          const toolUseBlocks = blocks.filter((b) => b.type === "tool_use");
+          const toolMap = new Map(
+            toolUseBlocks.map((b) => [String(b.id || ""), String(b.name || "tool")])
+          );
 
-              if (i + 1 < rawMessages.length && rawMessages[i + 1].role === "user") {
-                const nextRaw = rawMessages[i + 1].content;
-                if (nextRaw.trim().startsWith("[")) {
-                  try {
-                    const nextParsed = JSON.parse(nextRaw);
-                    const resultBlocks = nextParsed.filter((b: any) => b.type === "tool_result");
-                    if (resultBlocks.length > 0) {
-                      toolResults = resultBlocks.map((r: any) => ({
-                        toolName: toolMap.get(r.tool_use_id) || "tool",
-                        result: r.content,
-                      }));
-                    }
-                  } catch {}
-                }
-              }
-            } else if (m.role === "user") {
-              const hasToolResult = parsed.some((b: any) => b.type === "tool_result");
-              const hasText = parsed.some((b: any) => b.type === "text");
-
-              if (hasToolResult && !hasText) {
-                skip = true;
-              } else if (hasText) {
-                content = parsed.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
+          if (i + 1 < rawMessages.length && rawMessages[i + 1].role === "user") {
+            const nextMsg = rawMessages[i + 1];
+            const nextParsed = parseStoredMessageContent("user", nextMsg.content, nextMsg.tool_use_id);
+            if (nextParsed.isStructuredBlocks) {
+              const resultBlocks = nextParsed.blocks.filter((b) => b.type === "tool_result");
+              if (resultBlocks.length > 0) {
+                toolResults = resultBlocks.map((r) => ({
+                  toolName: toolMap.get(String(r.tool_use_id || "")) || "tool",
+                  result: r.content,
+                }));
               }
             }
           }
-        }
-      } catch {}
+        } else if (m.role === "user") {
+          const hasToolResult = parsedResult.blocks.some((b) => b.type === "tool_result");
+          const textParts = parsedResult.blocks
+            .filter((b) => b.type === "text" && typeof b.text === "string")
+            .map((b) => b.text as string);
 
-      if (!thinking && typeof content === "string") {
-        if (content.includes("<think>")) {
-          const matches = [...content.matchAll(/<think>([\s\S]*?)<\/think>/gi)];
-          if (matches.length > 0) {
-            thinking = matches.map((match) => match[1].trim()).filter(Boolean).join("\n\n");
-            content = content.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-          }
-        } else if (content.includes("<reasoning_summary>")) {
-          const matches = [...content.matchAll(/<reasoning_summary>([\s\S]*?)<\/reasoning_summary>/gi)];
-          if (matches.length > 0) {
-            thinking = matches.map((match) => match[1].trim()).filter(Boolean).join("\n\n");
-            content = content.replace(/<reasoning_summary>[\s\S]*?<\/reasoning_summary>/gi, "").replace(/<final_answer>|<\/final_answer>/gi, "").trim();
+          if (hasToolResult && textParts.length === 0) {
+            skip = true;
+          } else if (textParts.length > 0) {
+            content = textParts.join("\n");
           }
         }
+      }
+
+      if (m.role === "assistant" && typeof content === "string") {
+        const extracted = extractThinkingAndContent(content, thinking);
+        content = extracted.content;
+        thinking = extracted.thinking;
       }
 
       if (!skip) {
@@ -212,7 +207,10 @@ export async function PATCH(req: NextRequest, { params }: Params) {
       await toggleConversationStar(id, user.id, body.is_starred ? 1 : 0);
     }
 
-    const updated = (await findConversation(id, user.id))!;
+    const updated = await findConversationWithReplicaRetry(id, user.id);
+    if (!updated || updated.user_id !== user.id) {
+      return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+    }
     return NextResponse.json({
       id: updated.id,
       title: updated.title,
