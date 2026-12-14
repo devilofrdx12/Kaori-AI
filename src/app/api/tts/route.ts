@@ -6,22 +6,23 @@ import { reserveChatSpend, refundChatSpend, recordSpend } from "../lib/spend-gua
 import { resolveSpeechEmotion, sanitizeTextForSpeech } from "../lib/tts-sanitize";
 import { logger } from "../lib/logger";
 import { recordUsageEvent } from "../lib/db";
-
-const TTS_MODELS = [
-  "gemini-3.8-flash-tts",
-  "gemini-3.8-flash-lite-tts",
-  "gemini-2.5-flash-preview-tts",
-] as const;
+import {
+  buildInteractionsTtsBody,
+  buildTtsContentItems,
+  buildTtsUsageMetadata,
+  calculateTtsCostUsd,
+  canCascadeTtsFallback,
+  extractGenerateContentTokenUsage,
+  extractInteractionsTokenUsage,
+  getTtsModels,
+  isGemini38TtsModel,
+  resolveRetryAfterSeconds,
+  type TtsContentItem,
+  type TtsTokenUsage,
+} from "../lib/tts-helpers";
 
 const ALLOWED_VOICES = new Set(["Leda", "Aoede", "Kore", "Zephyr", "Puck", "Charon", "ja-jp-assistant-7"]);
 const TTS_RESERVE_USD = 0.01;
-const TTS_COST_PER_1K_CHARS = Number(process.env.TTS_COST_PER_1K_CHARS) > 0
-  ? Number(process.env.TTS_COST_PER_1K_CHARS)
-  : 0.002;
-
-function estimateTtsCostUsd(characters: number) {
-  return (Math.max(1, characters) / 1_000) * TTS_COST_PER_1K_CHARS;
-}
 
 function getDefaultVoiceName(): string {
   const designedVoice = (process.env.KAORI_TTS_VOICE_ID || "").trim();
@@ -73,14 +74,26 @@ function normalizeAudioPayload(base64Data: string, rawMimeType: string): { buffe
 }
 
 type TtsSynthesizeResult =
-  | { ok: true; data: string; mimeType: string }
-  | { ok: false; status: number; error: string; stopModelLoop?: boolean };
+  | { ok: true; data: string; mimeType: string; usage: TtsTokenUsage | null }
+  | { ok: false; status: number; error: string; retryAfterSec?: number; stopModelLoop?: boolean };
+
+async function buildTtsHttpErrorResult(resp: Response): Promise<Extract<TtsSynthesizeResult, { ok: false }>> {
+  const retryAfterSec =
+    resp.status === 429 ? await resolveRetryAfterSeconds(resp) : undefined;
+  return {
+    ok: false,
+    status: resp.status,
+    error: `TTS provider returned ${resp.status}`,
+    ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+    stopModelLoop: resp.status !== 429 && resp.status !== 503 && resp.status !== 404,
+  };
+}
 
 async function callInteractionsTts(args: {
   model: string;
   apiKey: string;
   voice: string;
-  contentItems: Array<{ type: "text"; text: string; annotations: Array<{ type: "speech_metadata"; style: string }> }>;
+  contentItems: TtsContentItem[];
   signal: AbortSignal;
 }): Promise<TtsSynthesizeResult> {
   const resp = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
@@ -89,24 +102,18 @@ async function callInteractionsTts(args: {
       "Content-Type": "application/json",
       "x-goog-api-key": args.apiKey,
     },
-    body: JSON.stringify({
-      model: args.model,
-      input: [{ type: "user_input", content: args.contentItems }],
-      response_format: { type: "audio" },
-      generation_config: {
-        speech_config: [{ voice: args.voice }],
-      },
-    }),
+    body: JSON.stringify(
+      buildInteractionsTtsBody({
+        model: args.model,
+        voice: args.voice,
+        contentItems: args.contentItems,
+      })
+    ),
     signal: args.signal,
   });
 
   if (!resp.ok) {
-    return {
-      ok: false,
-      status: resp.status,
-      error: `TTS provider returned ${resp.status}`,
-      stopModelLoop: resp.status !== 429 && resp.status !== 503 && resp.status !== 404,
-    };
+    return buildTtsHttpErrorResult(resp);
   }
 
   const payload = await resp.json();
@@ -127,6 +134,7 @@ async function callInteractionsTts(args: {
     ok: true,
     data: audioContent.data,
     mimeType: audioContent.mime_type || "audio/wav",
+    usage: extractInteractionsTokenUsage(payload),
   };
 }
 
@@ -161,12 +169,7 @@ async function callLegacyGenerateTts(args: {
   );
 
   if (!resp.ok) {
-    return {
-      ok: false,
-      status: resp.status,
-      error: `TTS provider returned ${resp.status}`,
-      stopModelLoop: resp.status !== 429 && resp.status !== 503 && resp.status !== 404,
-    };
+    return buildTtsHttpErrorResult(resp);
   }
 
   const payload = await resp.json();
@@ -183,6 +186,7 @@ async function callLegacyGenerateTts(args: {
     ok: true,
     data: inlineData.data,
     mimeType: inlineData.mimeType || "audio/wav",
+    usage: extractGenerateContentTokenUsage(payload),
   };
 }
 
@@ -201,9 +205,13 @@ export async function POST(req: NextRequest) {
 
   const rateCheck = await checkToolRateLimit(user.id, Boolean(user.is_pro));
   if (!rateCheck.allowed) {
+    const retryAfterSec = Math.max(0, Math.ceil(rateCheck.retryAfterSec));
     return NextResponse.json(
-      { error: "Rate limit reached. Please wait a moment before playing more audio.", retryAfterSec: rateCheck.retryAfterSec },
-      { status: 429 }
+      { error: "Rate limit reached. Please wait a moment before playing more audio.", retryAfterSec },
+      {
+        status: 429,
+        headers: { "Retry-After": String(retryAfterSec) },
+      }
     );
   }
 
@@ -235,11 +243,16 @@ export async function POST(req: NextRequest) {
   const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : getDefaultVoiceName();
   const expressive = body.expressive !== false;
   const isContinuation = body.isContinuation === true;
-  const modelsToTry = isContinuation
-    ? (["gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts"] as const)
-    : TTS_MODELS;
+  const modelsToTry = getTtsModels({ isContinuation });
 
-  const { emotion, plainScript, beats } = resolveSpeechEmotion(speechText);
+  const { emotion, style, plainScript, beats } = resolveSpeechEmotion(speechText);
+  const contentItems = buildTtsContentItems({
+    expressive,
+    isContinuation,
+    style,
+    plainScript,
+    beats,
+  });
 
   let spendReserved = false;
   try {
@@ -248,25 +261,16 @@ export async function POST(req: NextRequest) {
 
     let lastStatus = 500;
     let lastError = "TTS generation failed";
+    let sawRateLimit = false;
+    let retryAfterSec: number | undefined;
 
-    for (const model of modelsToTry) {
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const model = modelsToTry[i];
+      const nextModel = modelsToTry[i + 1];
       let result: TtsSynthesizeResult;
 
-      if (model.startsWith("gemini-3.8-")) {
+      if (isGemini38TtsModel(model)) {
         const candidateVoices = voiceName.startsWith("voice_") ? [voiceName, "Leda"] : [voiceName];
-        const contentItems = expressive
-          ? beats.map((beat) => ({
-              type: "text" as const,
-              text: beat.text,
-              annotations: [{ type: "speech_metadata" as const, style: beat.style }],
-            }))
-          : [
-              {
-                type: "text" as const,
-                text: plainScript,
-                annotations: [{ type: "speech_metadata" as const, style: "warm, natural conversational tone" }],
-              },
-            ];
 
         result = { ok: false, status: 500, error: "TTS generation failed" };
         for (const candidateVoice of candidateVoices) {
@@ -296,9 +300,28 @@ export async function POST(req: NextRequest) {
       }
 
       if (!result.ok) {
-        lastStatus = result.status;
-        lastError = result.error;
-        if (!result.stopModelLoop) {
+        if (result.status === 429) {
+          sawRateLimit = true;
+        }
+        if (result.retryAfterSec !== undefined) {
+          retryAfterSec =
+            retryAfterSec !== undefined
+              ? Math.max(retryAfterSec, result.retryAfterSec)
+              : result.retryAfterSec;
+        }
+        lastStatus = sawRateLimit ? 429 : result.status;
+        if (result.status === 429 || !sawRateLimit) {
+          lastError = result.error;
+        }
+        if (
+          canCascadeTtsFallback({
+            currentModel: model,
+            nextModel,
+            status: result.status,
+            sawRateLimit,
+            stopModelLoop: result.stopModelLoop,
+          })
+        ) {
           logger.warn({ model, status: result.status, userId: user.id }, "Gemini TTS model unavailable; trying fallback");
           continue;
         }
@@ -309,7 +332,11 @@ export async function POST(req: NextRequest) {
 
       await refundChatSpend(user.id, Boolean(user.is_pro), TTS_RESERVE_USD);
       spendReserved = false;
-      const estimatedCostUsd = estimateTtsCostUsd(speechText.length);
+      const { estimatedCostUsd, usageEstimated } = calculateTtsCostUsd({
+        model,
+        usage: result.usage,
+        speechChars: speechText.length,
+      });
       await recordSpend(user.id, estimatedCostUsd);
       await recordUsageEvent({
         userId: user.id,
@@ -319,19 +346,30 @@ export async function POST(req: NextRequest) {
         inputChars: speechText.length,
         outputChars: buffer.length,
         estimatedCostUsd,
-        metadata: { expressive, isContinuation, emotion, estimated: true },
+        metadata: buildTtsUsageMetadata({
+          expressive,
+          isContinuation,
+          emotion,
+          usage: result.usage,
+          usageEstimated,
+        }),
       });
+
+      const responseHeaders: Record<string, string> = {
+        "Content-Type": mimeType,
+        "Content-Length": String(buffer.length),
+        "X-Kaori-Emotion": emotion,
+        "X-Kaori-Model": model,
+        "Cache-Control": "no-store, no-cache, max-age=0",
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (result.usage) {
+        responseHeaders["X-Kaori-Total-Tokens"] = String(result.usage.totalTokens);
+      }
 
       return new Response(new Uint8Array(buffer), {
         status: 200,
-        headers: {
-          "Content-Type": mimeType,
-          "Content-Length": String(buffer.length),
-          "X-Kaori-Emotion": emotion,
-          "X-Kaori-Model": model,
-          "Cache-Control": "no-store, no-cache, max-age=0",
-          "X-Content-Type-Options": "nosniff",
-        },
+        headers: responseHeaders,
       });
     }
 
@@ -340,9 +378,17 @@ export async function POST(req: NextRequest) {
       spendReserved = false;
     }
 
+    const responseStatus = lastStatus === 429 ? 429 : 502;
     return NextResponse.json(
-      { error: lastError },
-      { status: lastStatus === 429 ? 429 : 502 }
+      responseStatus === 429 && retryAfterSec !== undefined
+        ? { error: lastError, retryAfterSec }
+        : { error: lastError },
+      {
+        status: responseStatus,
+        ...(responseStatus === 429 && retryAfterSec !== undefined
+          ? { headers: { "Retry-After": String(retryAfterSec) } }
+          : {}),
+      }
     );
   } catch (err) {
     if (spendReserved) {
