@@ -1,13 +1,25 @@
+import type { LookupAddress, LookupOptions } from "node:dns";
 import { lookup } from "node:dns/promises";
 import net from "node:net";
 import type { Agent, RequestInit as UndiciRequestInit } from "undici";
 
 const MAX_REDIRECTS = 3;
 
+export const BLOCKED_FETCH_DOMAINS = [
+  "pastebin.com",
+  "ghostbin.co",
+  "hastebin.com",
+  "0bin.net",
+  "evil.com",
+  "attacker.io",
+] as const;
+
 export function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((part) => Number(part));
-  if (parts.length !== 4 || parts.some((part) => Number.isNaN(part))) return true;
-  const [a, b] = parts;
+  const rawParts = ip.split(".");
+  if (rawParts.length !== 4) return true;
+  const parts = rawParts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : Number.NaN));
+  if (parts.some((part) => Number.isNaN(part) || part < 0 || part > 255)) return true;
+  const [a, b, c] = parts;
 
   return (
     a === 0 ||
@@ -16,7 +28,12 @@ export function isPrivateIpv4(ip: string): boolean {
     (a === 100 && b >= 64 && b <= 127) || // RFC 6598 CGNAT
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) || // RFC 6890 IETF Protocol Assignments
+    (a === 192 && b === 0 && c === 2) || // RFC 5737 TEST-NET-1
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) || // RFC 2544 Benchmarking
+    (a === 198 && b === 51 && c === 100) || // RFC 5737 TEST-NET-2
+    (a === 203 && b === 0 && c === 113) || // RFC 5737 TEST-NET-3
     a >= 224
   );
 }
@@ -106,6 +123,16 @@ export function isPrivateIpv6(ip: string): boolean {
     return isPrivateIpv4(hextetsToIpv4(h6, h7));
   }
 
+  // IPv4-translated ::ffff:0:0:0/96 (RFC 2765 / RFC 6890)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+    return true;
+  }
+
+  // Discard-Only 100::/64 (RFC 6666)
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+    return true;
+  }
+
   // Unique Local fc00::/7 (0xfc00..0xfdff)
   if ((h0 & 0xfe00) === 0xfc00) return true;
 
@@ -178,6 +205,39 @@ export type ValidatedUrl = {
   readonly resolvedAddress: string;
 };
 
+export function normalizeHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+export function isBlockedFetchDomain(rawHostname: string): boolean {
+  const normalized = normalizeHostname(rawHostname).replace(/^www\./, "");
+  if (!normalized) return false;
+  return BLOCKED_FETCH_DOMAINS.some(
+    (domain) => normalized === domain || normalized.endsWith(`.${domain}`)
+  );
+}
+
+export function isProhibitedHostOrIp(rawHostname: string): boolean {
+  const normalized = normalizeHostname(rawHostname);
+  if (!normalized) return true;
+
+  if (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "metadata.google.internal" ||
+    normalized === "metadata.goog" ||
+    normalized.endsWith(".internal") ||
+    normalized.endsWith(".local") ||
+    normalized === "0.0.0.0" ||
+    normalized === "::" ||
+    normalized === "::1"
+  ) {
+    return true;
+  }
+
+  return net.isIP(normalized) ? isPrivateIp(normalized) : false;
+}
+
 export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl> {
   if (typeof rawUrl !== "string" || rawUrl.length > 2048) {
     throw new Error("Invalid URL");
@@ -198,8 +258,7 @@ export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl
     throw new Error("URL credentials are not allowed");
   }
 
-  const hostname = parsed.hostname.toLowerCase();
-  const normalizedHostname = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const normalizedHostname = normalizeHostname(parsed.hostname);
 
   if (!normalizedHostname) {
     throw new Error("Invalid URL");
@@ -209,18 +268,12 @@ export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl
     throw new Error("Hostname is not allowed by configured allowlist");
   }
 
-  if (
-    normalizedHostname === "localhost" ||
-    normalizedHostname.endsWith(".localhost") ||
-    normalizedHostname === "metadata.google.internal" ||
-    normalizedHostname === "metadata.goog" ||
-    normalizedHostname.endsWith(".internal") ||
-    normalizedHostname.endsWith(".local") ||
-    normalizedHostname === "0.0.0.0" ||
-    normalizedHostname === "::" ||
-    normalizedHostname === "::1"
-  ) {
+  if (isProhibitedHostOrIp(normalizedHostname)) {
     throw new Error("Fetching internal networks is prohibited");
+  }
+
+  if (isBlockedFetchDomain(normalizedHostname)) {
+    throw new Error("Domain is blocked by QUARTZWALL policy");
   }
 
   if (!net.isIP(normalizedHostname) && parsed.hostname !== normalizedHostname) {
@@ -229,9 +282,6 @@ export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl
 
   // IP-literal URL: validate directly, no DNS resolution needed.
   if (net.isIP(normalizedHostname)) {
-    if (isPrivateIp(normalizedHostname)) {
-      throw new Error("Fetching internal networks is prohibited");
-    }
     return Object.freeze({
       href: parsed.href,
       hostname: normalizedHostname,
@@ -259,6 +309,45 @@ export async function assertPublicHttpUrl(rawUrl: unknown): Promise<ValidatedUrl
   });
 }
 
+type PinnedLookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address: string | LookupAddress[],
+  family?: number
+) => void;
+
+export function createPinnedLookup(pinnedHostname: string, pinnedAddress: string) {
+  const cleanPinnedHost = normalizeHostname(pinnedHostname);
+  const family: 4 | 6 = net.isIPv6(pinnedAddress) ? 6 : 4;
+
+  return (
+    hostname: string,
+    options: LookupOptions | PinnedLookupCallback,
+    maybeCallback?: PinnedLookupCallback
+  ) => {
+    const callback = typeof options === "function" ? options : maybeCallback;
+    const opts = typeof options === "function" ? undefined : options;
+    if (!callback) return;
+
+    const cleanLookupHost = normalizeHostname(hostname);
+    if (cleanLookupHost === cleanPinnedHost) {
+      if (opts?.all) {
+        callback(null, [{ address: pinnedAddress, family }]);
+      } else {
+        callback(null, pinnedAddress, family);
+      }
+      return;
+    }
+
+    // Should never happen — we construct the URL from the validated hostname.
+    const err = new Error("Unexpected hostname in pinned fetch") as NodeJS.ErrnoException;
+    if (opts?.all) {
+      callback(err, []);
+    } else {
+      callback(err, "", 0);
+    }
+  };
+}
+
 /**
  * Fetch a validated URL, pinning to the resolved IP to prevent DNS rebinding.
  * The Host header is set to the original hostname so TLS SNI and virtual
@@ -278,21 +367,9 @@ export async function fetchPublicHttpUrl(
     // differs from the resolved address (i.e. DNS-based hosts). This closes
     // the TOCTOU gap between DNS resolution and the actual TCP connection.
     if (current.hostname !== current.resolvedAddress) {
-      const family = net.isIPv6(current.resolvedAddress) ? 6 : 4;
-      const pinnedAddress = current.resolvedAddress;
-      const pinnedHostname = current.hostname;
-
       dispatcher = new UndiciAgent({
         connect: {
-          lookup: (hostname, _options, callback) => {
-            const cleanLookupHost = hostname.toLowerCase().replace(/\.+$/, "");
-            if (cleanLookupHost === pinnedHostname) {
-              callback(null, [{ address: pinnedAddress, family }]);
-            } else {
-              // Should never happen — we construct the URL from the validated hostname.
-              callback(new Error("Unexpected hostname in pinned fetch"), []);
-            }
-          },
+          lookup: createPinnedLookup(current.hostname, current.resolvedAddress),
         },
       });
     }
@@ -415,4 +492,400 @@ export async function readResponseBytesWithLimit(
     offset += chunk.byteLength;
   }
   return bytes;
+}
+
+const ACTIVE_HTML_TAGS = new Set([
+  "script",
+  "style",
+  "iframe",
+  "noscript",
+  "template",
+  "svg",
+]);
+const RAW_TEXT_HTML_TAGS = new Set(["script", "style"]);
+const VOID_HTML_TAGS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+const CHROME_HTML_TAGS = new Set(["nav", "footer", "header"]);
+
+type QuoteScanState = {
+  noDouble: boolean;
+  noSingle: boolean;
+};
+
+function readTagName(html: string, start: number): string {
+  let end = start;
+  while (end < html.length) {
+    const code = html.charCodeAt(end);
+    const isAlphaNum =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 45 || // -
+      code === 58 || // :
+      code === 95;   // _
+    if (!isAlphaNum) break;
+    end += 1;
+  }
+  return end > start ? html.slice(start, end) : "";
+}
+
+function isTagNameStartChar(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagBoundaryChar(ch: string | undefined): boolean {
+  return !ch || ch === ">" || ch === "/" || /\s/.test(ch);
+}
+
+function scanOpeningTagEnd(
+  html: string,
+  startAfterTagName: number,
+  quoteState: QuoteScanState
+): { gt: number; nextPos: number } {
+  let i = startAfterTagName;
+  while (i < html.length) {
+    const ch = html[i];
+    if (ch === ">") {
+      return { gt: i, nextPos: i + 1 };
+    }
+    if (ch === '"' && !quoteState.noDouble) {
+      const close = html.indexOf('"', i + 1);
+      if (close === -1) {
+        quoteState.noDouble = true;
+        i += 1;
+      } else {
+        i = close + 1;
+      }
+      continue;
+    }
+    if (ch === "'" && !quoteState.noSingle) {
+      const close = html.indexOf("'", i + 1);
+      if (close === -1) {
+        quoteState.noSingle = true;
+        i += 1;
+      } else {
+        i = close + 1;
+      }
+      continue;
+    }
+    if (ch === "<") {
+      const nextCode = html.charCodeAt(i + 1);
+      if (
+        isTagNameStartChar(nextCode) ||
+        nextCode === 47 || // /
+        nextCode === 33    // !
+      ) {
+        return { gt: -1, nextPos: i };
+      }
+    }
+    i += 1;
+  }
+  return { gt: -1, nextPos: html.length };
+}
+
+function findClosingRawTag(html: string, start: number, tagNameLower: string): number {
+  let cursor = start;
+  while (cursor < html.length) {
+    const idx = html.indexOf("</", cursor);
+    if (idx === -1) return html.length;
+    const nameEnd = idx + 2 + tagNameLower.length;
+    if (
+      html.slice(idx + 2, nameEnd).toLowerCase() === tagNameLower &&
+      isTagBoundaryChar(html[nameEnd])
+    ) {
+      const gt = html.indexOf(">", nameEnd);
+      return gt === -1 ? html.length : gt + 1;
+    }
+    cursor = idx + 2;
+  }
+  return html.length;
+}
+
+function skipHtmlBlockElement(
+  html: string,
+  startAfterOpenGt: number,
+  blockTagLower: string,
+  quoteState: QuoteScanState
+): number {
+  let depth = 1;
+  let pos = startAfterOpenGt;
+
+  while (pos < html.length && depth > 0) {
+    const lt = html.indexOf("<", pos);
+    if (lt === -1) return html.length;
+
+    if (html.startsWith("<!--", lt)) {
+      const commentEnd = html.indexOf("-->", lt + 4);
+      pos = commentEnd === -1 ? html.length : commentEnd + 3;
+      continue;
+    }
+
+    if (html[lt + 1] === "/") {
+      const closeTag = readTagName(html, lt + 2);
+      const closeLower = closeTag.toLowerCase();
+      const afterName = lt + 2 + closeTag.length;
+      if (closeLower === blockTagLower && isTagBoundaryChar(html[afterName])) {
+        const closeGt = html.indexOf(">", afterName);
+        if (closeGt === -1) return html.length;
+        depth -= 1;
+        pos = closeGt + 1;
+        if (depth === 0) return pos;
+      } else {
+        pos = lt + 2;
+      }
+      continue;
+    }
+
+    if (isTagNameStartChar(html.charCodeAt(lt + 1))) {
+      const openTag = readTagName(html, lt + 1);
+      const openLower = openTag.toLowerCase();
+      const afterName = lt + 1 + openTag.length;
+      if (isTagBoundaryChar(html[afterName])) {
+        if (RAW_TEXT_HTML_TAGS.has(openLower)) {
+          const { gt, nextPos } = scanOpeningTagEnd(html, afterName, quoteState);
+          pos = gt === -1 ? nextPos : findClosingRawTag(html, gt + 1, openLower);
+          continue;
+        }
+        if (openLower === blockTagLower) {
+          const { gt, nextPos } = scanOpeningTagEnd(html, afterName, quoteState);
+          if (gt !== -1) {
+            const attrText = html.slice(afterName, gt);
+            if (!VOID_HTML_TAGS.has(openLower) && !/\/\s*$/.test(attrText)) {
+              depth += 1;
+            }
+            pos = gt + 1;
+          } else {
+            pos = nextPos;
+          }
+          continue;
+        }
+      }
+    }
+
+    pos = lt + 1;
+  }
+
+  return pos;
+}
+
+function isHiddenTagAttributes(attrText: string): boolean {
+  if (!attrText) return false;
+  if (/(?:^|\s)hidden(?:\s*=|(?=\s|$))/i.test(attrText)) return true;
+  if (/(?:^|\s)aria-hidden\s*=\s*(?:"true"|'true'|true(?=\s|$))/i.test(attrText)) return true;
+  if (/\b(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(attrText)) return true;
+  return false;
+}
+
+function stripHtmlBlocks(
+  html: string,
+  options: {
+    stripTags: Set<string>;
+    stripComments: boolean;
+    stripHiddenAttrs: boolean;
+  }
+): { safeHtml: string; removedBlocks: number } {
+  const quoteState: QuoteScanState = { noDouble: false, noSingle: false };
+  const chunks: string[] = [];
+  let removedBlocks = 0;
+  let pos = 0;
+
+  while (pos < html.length) {
+    const lt = html.indexOf("<", pos);
+    if (lt === -1) {
+      chunks.push(html.slice(pos));
+      break;
+    }
+
+    if (lt > pos) {
+      chunks.push(html.slice(pos, lt));
+    }
+
+    if (options.stripComments && html.startsWith("<!--", lt)) {
+      const commentEnd = html.indexOf("-->", lt + 4);
+      removedBlocks += 1;
+      chunks.push(" ");
+      pos = commentEnd === -1 ? html.length : commentEnd + 3;
+      continue;
+    }
+
+    if (isTagNameStartChar(html.charCodeAt(lt + 1))) {
+      const tagName = readTagName(html, lt + 1);
+      const tagLower = tagName.toLowerCase();
+      const afterName = lt + 1 + tagName.length;
+      if (isTagBoundaryChar(html[afterName])) {
+        const { gt, nextPos } = scanOpeningTagEnd(html, afterName, quoteState);
+        if (gt === -1) {
+          chunks.push(html.slice(lt, nextPos));
+          pos = nextPos;
+          continue;
+        }
+
+        const attrText = html.slice(afterName, gt);
+        const isActive = options.stripTags.has(tagLower);
+        const isHidden = options.stripHiddenAttrs && isHiddenTagAttributes(attrText);
+
+        if (isActive || isHidden) {
+          if (isHidden) {
+            removedBlocks += 1;
+          }
+          const isSelfClosing =
+            !RAW_TEXT_HTML_TAGS.has(tagLower) &&
+            (VOID_HTML_TAGS.has(tagLower) || /\/\s*$/.test(attrText));
+          if (isSelfClosing) {
+            pos = gt + 1;
+          } else if (RAW_TEXT_HTML_TAGS.has(tagLower)) {
+            pos = findClosingRawTag(html, gt + 1, tagLower);
+          } else {
+            pos = skipHtmlBlockElement(html, gt + 1, tagLower, quoteState);
+          }
+          chunks.push(" ");
+          continue;
+        }
+
+        chunks.push(html.slice(lt, gt + 1));
+        pos = gt + 1;
+        continue;
+      }
+    }
+
+    chunks.push("<");
+    pos = lt + 1;
+  }
+
+  return { safeHtml: chunks.join(""), removedBlocks };
+}
+
+/**
+ * Linear-time O(N) HTML cleaner that removes comments, active elements
+ * (script/style/iframe/noscript/template/svg), and hidden blocks including
+ * arbitrarily nested child elements.
+ */
+export function removeHiddenAndActiveContent(html: string): {
+  safeHtml: string;
+  removedHiddenBlocks: number;
+} {
+  const { safeHtml, removedBlocks } = stripHtmlBlocks(html, {
+    stripTags: ACTIVE_HTML_TAGS,
+    stripComments: true,
+    stripHiddenAttrs: true,
+  });
+  return { safeHtml, removedHiddenBlocks: removedBlocks };
+}
+
+/**
+ * Linear-time O(N) removal of `<nav>`, `<footer>`, and `<header>` chrome blocks.
+ */
+export function stripChromeElements(html: string): string {
+  return stripHtmlBlocks(html, {
+    stripTags: CHROME_HTML_TAGS,
+    stripComments: false,
+    stripHiddenAttrs: false,
+  }).safeHtml;
+}
+
+/**
+ * Linear-time O(N) HTML tag stripper that avoids quadratic backtracking on
+ * unclosed `<` tokens.
+ */
+export function stripHtmlTagsLinear(input: string): string {
+  const chunks: string[] = [];
+  let pos = 0;
+
+  while (pos < input.length) {
+    const lt = input.indexOf("<", pos);
+    if (lt === -1) {
+      chunks.push(input.slice(pos));
+      break;
+    }
+    if (lt > pos) {
+      chunks.push(input.slice(pos, lt));
+    }
+    const gt = input.indexOf(">", lt + 1);
+    if (gt === -1) {
+      chunks.push(input.slice(lt));
+      break;
+    }
+    chunks.push(" ");
+    pos = gt + 1;
+  }
+
+  return chunks.join("");
+}
+
+/**
+ * Safely unwraps DuckDuckGo redirect URLs (`uddg` query param) without double
+ * decoding or throwing `URIError` on malformed percent encodings.
+ */
+export function unwrapDuckDuckGoUrl(rawUrl: string): string {
+  const normalized = rawUrl.trim().replace(/^\/\//, "https://");
+
+  try {
+    const parsed = new URL(normalized);
+    const wrappedUrl = parsed.searchParams.get("uddg");
+    if (wrappedUrl) {
+      return wrappedUrl.trim().replace(/^\/\//, "https://");
+    }
+    return parsed.toString();
+  } catch {
+    try {
+      const decoded = decodeURIComponent(normalized);
+      try {
+        const parsed = new URL(decoded);
+        const wrappedUrl = parsed.searchParams.get("uddg");
+        if (wrappedUrl) {
+          return wrappedUrl.trim().replace(/^\/\//, "https://");
+        }
+        return parsed.toString();
+      } catch {
+        return decoded;
+      }
+    } catch {
+      return normalized;
+    }
+  }
+}
+
+/**
+ * Validates and deduplicates primary + optional secondary search queries
+ * without dropping the 3rd distinct entry in `extraQueries`.
+ */
+export function buildSearchQueryList(
+  primaryQuery: unknown,
+  extraQueries: unknown,
+  validateQuery: (value: unknown) => string,
+  maxExtraQueries = 3
+): string[] {
+  const validatedPrimary = validateQuery(primaryQuery);
+  const result = [validatedPrimary];
+  const seen = new Set([validatedPrimary.toLowerCase()]);
+
+  if (Array.isArray(extraQueries)) {
+    let addedExtra = 0;
+    for (const candidate of extraQueries) {
+      const validated = validateQuery(candidate);
+      const key = validated.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (addedExtra < maxExtraQueries) {
+        result.push(validated);
+        addedExtra += 1;
+      }
+    }
+  }
+
+  return result;
 }

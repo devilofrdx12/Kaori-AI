@@ -18,17 +18,28 @@ export default function CodeBlock({
   children,
 }: {
   className?: string;
-  children: unknown;
+  children?: unknown;
 }) {
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<"code" | "preview">("code");
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const codeString = extractText(children).replace(/\n$/, "");
   const match = /language-([^\s]+)/.exec(className || "");
   const language = match ? match[1] : "text";
+  const normalizedLanguage = language.toLowerCase();
 
-  const canPreview = language === "html" || language === "svg";
+  const canPreview = normalizedLanguage === "html" || normalizedLanguage === "svg";
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (activeTab === "preview" && iframeRef.current) {
@@ -41,7 +52,8 @@ export default function CodeBlock({
     try {
       await navigator.clipboard.writeText(codeString);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
     } catch (err) {
       console.error("Copy failed:", err);
     }
@@ -58,6 +70,7 @@ export default function CodeBlock({
           {canPreview ? (
             <div className="flex bg-black/5 dark:bg-white/10 rounded-lg p-0.5 ml-1">
               <button
+                type="button"
                 onClick={() => setActiveTab("code")}
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
                   activeTab === "code"
@@ -69,6 +82,7 @@ export default function CodeBlock({
                 Code
               </button>
               <button
+                type="button"
                 onClick={() => setActiveTab("preview")}
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
                   activeTab === "preview"
@@ -88,6 +102,7 @@ export default function CodeBlock({
         </div>
 
         <button
+          type="button"
           onClick={handleCopy}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/80 dark:bg-white/10 border border-black/5 dark:border-white/10 hover:bg-white dark:hover:bg-white/20 text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white transition-all shadow-sm active-press hover-lift"
         >

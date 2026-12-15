@@ -14,6 +14,7 @@ export async function streamGroqChatCompletion({
   messages,
   system,
   tools,
+  toolChoice,
   maxTokens = 4096,
   signal,
 }: {
@@ -21,6 +22,7 @@ export async function streamGroqChatCompletion({
   messages: KaoriMessage[];
   system?: string;
   tools?: KaoriTool[];
+  toolChoice?: "auto" | "none";
   maxTokens?: number;
   signal?: AbortSignal;
 }): Promise<Response> {
@@ -33,6 +35,7 @@ export async function streamGroqChatCompletion({
     messages,
     system,
     tools,
+    toolChoice,
     maxTokens,
     signal,
   });

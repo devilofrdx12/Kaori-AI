@@ -19,13 +19,13 @@ export const THINKING_CAP_OPTIONS: {
   description: string;
 }[] = [
   { id: "minimal", label: "Minimal", description: "Fastest responses with minimal thinking" },
-  { id: "low", label: "Low", description: "Light reasoning for straightforward tasks" },
+  { id: "low", label: "Low", description: "Light reasoning for straightforward tasks (Hydrogen default)" },
   { id: "medium", label: "Medium", description: "Balanced reasoning speed and depth" },
-  { id: "high", label: "High", description: "Deep reasoning (Hydrogen default)" },
+  { id: "high", label: "High", description: "Deep reasoning for complex multi-step problems" },
   { id: "xhigh", label: "XHigh", description: "Maximum thinking depth for hard problems" },
 ];
 
-export const DEFAULT_THINKING_CAP: ThinkingCap = "high";
+export const DEFAULT_THINKING_CAP: ThinkingCap = "low";
 
 export function getThinkingCapSelectedTextClass(cap: ThinkingCap): string {
   if (cap === "xhigh") return "thinking-cap-xhigh-text font-semibold";
@@ -97,7 +97,7 @@ export const MODEL_OPTIONS: ModelOption[] = [
     supportsVision: true,
     supportsThinking: true,
     thinkingCaps: ["minimal", "low", "medium", "high", "xhigh"],
-    defaultThinkingCap: "high",
+    defaultThinkingCap: "low",
   },
   {
     id: "gemini-flash-lite-latest",
@@ -166,3 +166,25 @@ export const MODEL_OPTIONS: ModelOption[] = [
 ];
 
 export const DEFAULT_MODEL = "openai/gpt-oss-120b";
+
+export function getModelOption(modelId: string): ModelOption | undefined {
+  return MODEL_OPTIONS.find((m) => m.id === modelId);
+}
+
+export function modelSupportsVision(modelId: string): boolean {
+  return getModelOption(modelId)?.supportsVision ?? false;
+}
+
+export function resolveThinkingCapForModel(
+  modelId: string,
+  preferredCap?: ThinkingCap
+): ThinkingCap | undefined {
+  const option = getModelOption(modelId);
+  const caps = option?.thinkingCaps;
+  if (!caps || caps.length === 0) return undefined;
+  if (preferredCap && caps.includes(preferredCap)) return preferredCap;
+  if (option.defaultThinkingCap && caps.includes(option.defaultThinkingCap)) {
+    return option.defaultThinkingCap;
+  }
+  return caps[0];
+}

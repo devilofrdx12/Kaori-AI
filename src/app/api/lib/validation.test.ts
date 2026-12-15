@@ -72,8 +72,8 @@ test("Gemini 4 Hydrogen is listed in UI & backend allowlists with adjustable thi
   for (const level of ["minimal", "low", "medium", "high", "xhigh"] as const) {
     assert.equal(validateThinkingCap("gemini-4-hydrogen", level), level);
   }
-  assert.equal(validateThinkingCap("gemini-4-hydrogen", undefined), "high");
-  assert.equal(validateThinkingCap("gemini-4-hydrogen", "invalid-cap"), "high");
+  assert.equal(validateThinkingCap("gemini-4-hydrogen", undefined), "low");
+  assert.equal(validateThinkingCap("gemini-4-hydrogen", "invalid-cap"), "low");
   assert.equal(validateThinkingCap("openai/gpt-oss-120b", "xhigh"), undefined);
   assert.equal(validateThinkingCap("gemini-3.5-flash", "high"), undefined);
 

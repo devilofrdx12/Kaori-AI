@@ -53,8 +53,29 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
       response = await fetch(url, { ...init, credentials: "include", cache: "no-store" });
     }
   }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  const text = await response.text();
+  let data: Record<string, unknown> | null = null;
+  if (text.trim()) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch (err) {
+      if (!response.ok) {
+        throw new Error(`Request failed (${response.status}): ${text.slice(0, 100)}`);
+      }
+      throw new Error(
+        `Failed to parse API response (${response.status}): ${
+          err instanceof Error ? err.message : "Invalid JSON"
+        }`
+      );
+    }
+  }
+  if (!response.ok) {
+    const errMsg =
+      data && typeof data === "object" && typeof data.error === "string"
+        ? data.error
+        : `Request failed (${response.status})`;
+    throw new Error(errMsg);
+  }
   return data as T;
 }
 
@@ -68,14 +89,14 @@ export const createProject = (fields: Pick<Project, "name" | "description" | "in
   });
 
 export const updateProject = (id: string, fields: Pick<Project, "name" | "description" | "instructions">) =>
-  request<Project>(`/api/projects/${id}`, {
+  request<Project>(`/api/projects/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { ...HEADERS, "Content-Type": "application/json" },
     body: JSON.stringify(fields),
   });
 
 export const deleteProject = (id: string) =>
-  request<{ success: true }>(`/api/projects/${id}`, { method: "DELETE", headers: HEADERS });
+  request<{ success: true }>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE", headers: HEADERS });
 
 export const listMemories = () => request<Memory[]>("/api/memories", { headers: HEADERS });
 
@@ -87,17 +108,17 @@ export const createMemory = (content: string, tags: string[]) =>
   });
 
 export const updateMemory = (id: string, content: string, tags: string[]) =>
-  request<Memory>(`/api/memories/${id}`, {
+  request<Memory>(`/api/memories/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { ...HEADERS, "Content-Type": "application/json" },
     body: JSON.stringify({ content, tags }),
   });
 
 export const deleteMemory = (id: string) =>
-  request<{ success: true }>(`/api/memories/${id}`, { method: "DELETE", headers: HEADERS });
+  request<{ success: true }>(`/api/memories/${encodeURIComponent(id)}`, { method: "DELETE", headers: HEADERS });
 
 export const updateMemoryStatus = (id: string, status: Memory["status"]) =>
-  request<{ success: true; status: string }>(`/api/memories/${id}`, {
+  request<{ success: true; status: string }>(`/api/memories/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { ...HEADERS, "Content-Type": "application/json" },
     body: JSON.stringify({ status }),

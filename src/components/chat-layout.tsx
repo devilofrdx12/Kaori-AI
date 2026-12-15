@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 
 import Sidebar from "./sidebar";
@@ -17,6 +17,8 @@ import {
   DEFAULT_THINKING_CAP,
   MODEL_OPTIONS,
   THINKING_CAP_OPTIONS,
+  getModelOption,
+  resolveThinkingCapForModel,
   type ChatFeatureMode,
   type ImageDetail,
   type ThinkingCap,
@@ -26,6 +28,8 @@ import type { Project } from "@/lib/workspace-api";
 import { me, logout as apiLogout, AuthUser } from "./auth";
 import { Play, Pause, RotateCcw } from "lucide-react";
 import { useNetworkStatus } from "@/hooks/use-network-status";
+import { useKaoriVoice } from "@/hooks/use-kaori-voice";
+import type { Emotion as AvatarEmotion } from "@/animation/ExpressionController";
 import NetworkStatusBanner from "./network-status-banner";
 import {
   listChats,
@@ -37,10 +41,45 @@ import {
   toggleStarChat,
 } from "@/lib/chat-api";
 
-type AvatarEmotion = "idle" | "happy" | "shy" | "caring" | "thinking";
+function subscribeSettings(callback: () => void) {
+  window.addEventListener("kaori_settings_changed", callback);
+  window.addEventListener("storage", callback);
+  return () => {
+    window.removeEventListener("kaori_settings_changed", callback);
+    window.removeEventListener("storage", callback);
+  };
+}
 
-function getInitialModel() {
+function getStoredModelSnapshot(): string {
+  try {
+    const storedModel = localStorage.getItem("kaori_model");
+    if (storedModel && MODEL_OPTIONS.some((option) => option.id === storedModel)) {
+      return storedModel;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
   return DEFAULT_MODEL;
+}
+
+function getStoredThinkingCapSnapshot(): ThinkingCap {
+  try {
+    const storedCap = localStorage.getItem("kaori_thinking_cap");
+    if (storedCap && THINKING_CAP_OPTIONS.some((option) => option.id === storedCap)) {
+      return storedCap as ThinkingCap;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return DEFAULT_THINKING_CAP;
+}
+
+function getServerModelSnapshot(): string {
+  return DEFAULT_MODEL;
+}
+
+function getServerThinkingCapSnapshot(): ThinkingCap {
+  return DEFAULT_THINKING_CAP;
 }
 
 function getTimeGreeting() {
@@ -90,10 +129,15 @@ function ChatLayoutInner() {
   const router = useRouter();
   const [user, setUser] = useState<AuthUser | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(getInitialSidebarOpen);
-  const [model, setModel] = useState(getInitialModel);
-  const [thinkingCap, setThinkingCap] = useState<ThinkingCap>(DEFAULT_THINKING_CAP);
+  const model = useSyncExternalStore(subscribeSettings, getStoredModelSnapshot, getServerModelSnapshot);
+  const thinkingCap = useSyncExternalStore(
+    subscribeSettings,
+    getStoredThinkingCapSnapshot,
+    getServerThinkingCapSnapshot
+  );
   const [pendingPrompt, setPendingPrompt] = useState<{ text: string; files?: File[] | null; imageDetail?: ImageDetail; featureMode?: ChatFeatureMode; thinkingCap?: ThinkingCap; messageId?: string } | null>(null);
   const [avatarState, setAvatarState] = useState<{ emotion: AvatarEmotion; speaking: boolean }>({ emotion: "idle", speaking: false });
+  const voicePlayer = useKaoriVoice();
 
   const [chats, setChats] = useState<ChatThread[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
@@ -118,20 +162,21 @@ function ChatLayoutInner() {
     return () => window.clearTimeout(timeoutId);
   }, []);
 
-  // Setup hydration
+  // Normalize unknown stored model and adjust mobile sidebar after mount
   useEffect(() => {
     if (typeof window !== "undefined") {
-      const storedModel = localStorage.getItem("kaori_model");
-      if (storedModel && MODEL_OPTIONS.some((option) => option.id === storedModel)) {
-        // Use timeout to avoid synchronous setState cascading render warning
-        setTimeout(() => setModel(storedModel), 0);
-      } else if (storedModel) {
-        localStorage.setItem("kaori_model", DEFAULT_MODEL);
-      }
-
-      const storedThinkingCap = localStorage.getItem("kaori_thinking_cap");
-      if (storedThinkingCap && THINKING_CAP_OPTIONS.some((option) => option.id === storedThinkingCap)) {
-        setTimeout(() => setThinkingCap(storedThinkingCap as ThinkingCap), 0);
+      try {
+        const storedModel = localStorage.getItem("kaori_model");
+        if (storedModel && !MODEL_OPTIONS.some((option) => option.id === storedModel)) {
+          localStorage.setItem("kaori_model", DEFAULT_MODEL);
+          const defaultOption = getModelOption(DEFAULT_MODEL);
+          if (defaultOption) {
+            localStorage.setItem("kaori_provider", defaultOption.provider);
+          }
+          window.dispatchEvent(new Event("kaori_settings_changed"));
+        }
+      } catch {
+        // Ignore storage errors
       }
 
       // Fix hydration mismatch for sidebar by checking window size after initial render
@@ -141,34 +186,34 @@ function ChatLayoutInner() {
     }
   }, []);
 
-  // Listen for global settings changes
-  useEffect(() => {
-    const handleSettingsChange = () => {
-      const storedModel = localStorage.getItem("kaori_model");
-      if (storedModel && MODEL_OPTIONS.some((option) => option.id === storedModel)) {
-        setModel(storedModel);
-      }
-      const storedThinkingCap = localStorage.getItem("kaori_thinking_cap");
-      if (storedThinkingCap && THINKING_CAP_OPTIONS.some((option) => option.id === storedThinkingCap)) {
-        setThinkingCap(storedThinkingCap as ThinkingCap);
-      }
-    };
-    window.addEventListener("kaori_settings_changed", handleSettingsChange);
-    return () => window.removeEventListener("kaori_settings_changed", handleSettingsChange);
-  }, []);
-
   const handleModelChange = (nextModel: string) => {
-    setModel(nextModel);
     if (typeof window !== "undefined") {
-      localStorage.setItem("kaori_model", nextModel);
+      try {
+        localStorage.setItem("kaori_model", nextModel);
+        const matched = getModelOption(nextModel);
+        if (matched) {
+          localStorage.setItem("kaori_provider", matched.provider);
+        }
+        window.dispatchEvent(new Event("kaori_settings_changed"));
+      } catch {
+        // Ignore storage errors
+      }
     }
   };
 
   const handleThinkingCapChange = (nextCap: ThinkingCap) => {
-    setThinkingCap(nextCap);
     if (typeof window !== "undefined") {
-      localStorage.setItem("kaori_thinking_cap", nextCap);
+      try {
+        localStorage.setItem("kaori_thinking_cap", nextCap);
+        window.dispatchEvent(new Event("kaori_settings_changed"));
+      } catch {
+        // Ignore storage errors
+      }
     }
+  };
+
+  const handleToggleSpeak = (id: string, text: string) => {
+    void voicePlayer.playMessage(id, text, { expressive: true });
   };
 
   // Init: check auth + load chats
@@ -311,11 +356,11 @@ function ChatLayoutInner() {
 
   // ── DELETE CHAT ──
   async function handleDeleteChat(id: string) {
-    setChats((prev) => prev.filter((c) => c.id !== id));
+    const remaining = chats.filter((c) => c.id !== id);
+    setChats(remaining);
     if (activeChatId === id) {
-      const remaining = chats.filter((c) => c.id !== id);
       if (remaining.length) {
-        setActiveChatId(remaining[0].id);
+        await handleSelectChat(remaining[0].id);
       } else {
         await handleNewChat();
       }
@@ -354,7 +399,7 @@ function ChatLayoutInner() {
     messageThinkingCap?: ThinkingCap
   ) {
     if (!text && !files?.length) return;
-    const resolvedThinkingCap = messageThinkingCap ?? thinkingCap;
+    const resolvedThinkingCap = resolveThinkingCapForModel(model, messageThinkingCap ?? thinkingCap);
 
     let targetChatId = activeChatId;
     const shouldRename = !activeChat || activeChat.messages.length === 0;
@@ -409,7 +454,11 @@ function ChatLayoutInner() {
       {/* Floating Avatar */}
       {showAvatar && (
         <div className="hidden lg:block fixed bottom-0 right-0 2xl:right-6 w-[260px] 2xl:w-[320px] h-[480px] 2xl:h-[580px] z-[25] pointer-events-none opacity-95 transition-all duration-700 ease-[cubic-bezier(0.34,1.56,0.64,1)] will-change-transform animate-fade-in">
-          <AnimatedAvatar emotion={avatarState.emotion} speaking={avatarState.speaking} />
+          <AnimatedAvatar
+            emotion={voicePlayer.isSpeaking ? voicePlayer.speakingEmotion : avatarState.emotion}
+            speaking={voicePlayer.isSpeaking || avatarState.speaking}
+            audioLevel={voicePlayer.isSpeaking ? voicePlayer.audioLevel : 0}
+          />
         </div>
       )}
 
@@ -458,6 +507,21 @@ function ChatLayoutInner() {
               }}
               onRetry={() => void networkStatus.reconnectNow()}
             />
+            {voicePlayer.error && (
+              <div
+                role="status"
+                className="mt-2 flex items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-900 dark:text-amber-200 backdrop-blur-xl animate-fade-in"
+              >
+                <span className="truncate">{voicePlayer.error}</span>
+                <button
+                  type="button"
+                  onClick={voicePlayer.clearError}
+                  className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
           </div>
 
           {activeTab === "chats" ? (
@@ -483,6 +547,9 @@ function ChatLayoutInner() {
                   onAvatarStateChange={(emotion, speaking) => setAvatarState({ emotion, speaking })}
                   pendingPrompt={pendingPrompt}
                   clearPendingPrompt={() => setPendingPrompt(null)}
+                  playingMessageId={voicePlayer.playingMessageId}
+                  loadingMessageId={voicePlayer.loadingMessageId}
+                  onToggleSpeak={handleToggleSpeak}
                 />
               )}
             </>

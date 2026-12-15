@@ -5,8 +5,8 @@ function readPositiveUsdEnv(name: string, fallback: number) {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
-export const DAILY_LIMIT = readPositiveUsdEnv("DAILY_SPEND_LIMIT_USD", 2.0);
-export const DAILY_PRO_LIMIT = readPositiveUsdEnv("DAILY_PRO_SPEND_LIMIT_USD", 25.0);
+export const DAILY_LIMIT = readPositiveUsdEnv("DAILY_SPEND_LIMIT_USD", 3.0);
+export const DAILY_PRO_LIMIT = readPositiveUsdEnv("DAILY_PRO_SPEND_LIMIT_USD", 30.0);
 export const CHAT_REQUEST_RESERVE_USD = readPositiveUsdEnv("CHAT_REQUEST_RESERVE_USD", 0.1);
 
 function startOfCurrentUtcDay() {
@@ -145,7 +145,10 @@ export async function recordSpend(
 const MODEL_COST_PER_1K_OUTPUT: Record<string, number> = {
   // Gemini
   "gemini-4-hydrogen": 0.0004, // Google AI Studio free tier (tracked at Flash rate to curb abuse)
+  "gemini-flash-lite-latest": 0.0004,
   "gemini-3.8-flash": 0.0004,
+  "gemini-3.7-flash": 0.0004,
+  "gemini-3.5-flash-lite": 0.0004,
   "gemini-3.5-flash": 0.0004,
   "gemini-2.5-pro": 0.01,
   "gemini-": 0.001,            // fallback for other gemini models

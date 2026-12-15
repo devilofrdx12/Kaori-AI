@@ -9,11 +9,12 @@ import rehypeHighlight from "rehype-highlight";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import katex from "katex";
-import { Copy, Check, User, Pencil, ChevronDown, Brain, RotateCcw, Download, Globe } from "lucide-react";
-import { ChatMessage, ToolResultData } from "./types";
+import { Copy, Check, User, Pencil, ChevronDown, Brain, RotateCcw, Download, Globe, Volume2, Square, Loader2 } from "lucide-react";
+import { ChatMessage, ToolResultData, UploadFile } from "./types";
 import CodeBlock from "./code-block";
 import ToolResultCard from "./tool-result-card";
 import { preprocessMarkdown } from "./markdown-preprocess";
+import { getSafeDownloadUrl } from "@/lib/utils";
 import type { Components } from "react-markdown";
 
 /* ── Collapsible thinking block (Claude-style & matching WebSearchResultCard pill UI) ── */
@@ -44,6 +45,8 @@ export function ThinkingBlock({
     <div className="my-2 animate-fade-in">
       {/* Pill — matches WebSearchResultCard & ThinkingIndicator layout exactly */}
       <button
+        type="button"
+        aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
         className={`
           flex items-center gap-2 px-4 py-2.5 rounded-2xl
@@ -101,9 +104,13 @@ export function ThinkingBlock({
 
       {/* Expandable content */}
       <div
+        aria-hidden={!open}
+        inert={!open || undefined}
         className={`
-          overflow-hidden transition-all duration-300 ease-out
-          ${open ? "max-h-[600px] opacity-100 mt-2" : "max-h-0 opacity-0 mt-0"}
+          transition-all duration-300 ease-out
+          ${open
+            ? "max-h-[600px] opacity-100 mt-2 overflow-y-auto"
+            : "max-h-0 opacity-0 mt-0 overflow-hidden invisible pointer-events-none"}
         `}
       >
         <div className="ml-5 pl-3 border-l-2 border-[hsl(var(--primary)/0.2)] space-y-2">
@@ -115,6 +122,7 @@ export function ThinkingBlock({
                   key={`tb-tr-${i}`}
                   toolName={tr.toolName}
                   result={typeof tr.result === "string" ? tr.result : JSON.stringify(tr.result)}
+                  input={tr.input}
                 />
               ))}
             </div>
@@ -175,13 +183,21 @@ function renderKatexMarkup(expr: string, displayMode: boolean): React.ReactEleme
   }
 }
 
-const sanitizeSchema = {
+const SAFE_MARKDOWN_CLASS = /^(?:math|math-inline|math-display|language-[A-Za-z0-9_-]+|hljs(?:-[A-Za-z0-9_-]+)*)$/;
+
+export const sanitizeSchema = {
   ...defaultSchema,
   attributes: {
     ...defaultSchema.attributes,
     code: [["className", /^language-/, "math-inline", "math-display"]],
-    span: [...(defaultSchema.attributes?.span || []), "className"],
-    div: [...(defaultSchema.attributes?.div || []), "className"],
+    span: [
+      ...(defaultSchema.attributes?.span || []).filter((attr) => attr !== "className"),
+      ["className", SAFE_MARKDOWN_CLASS],
+    ],
+    div: [
+      ...(defaultSchema.attributes?.div || []).filter((attr) => attr !== "className"),
+      ["className", SAFE_MARKDOWN_CLASS],
+    ],
   },
 };
 
@@ -234,18 +250,6 @@ const memoizedComponents: Components = {
       );
     }
 
-    const raw = textContent.trim();
-    // Safety net: if inline code still contains math delimiters or starts with LaTeX command, render with KaTeX
-    if (
-      raw &&
-      ((raw.startsWith("$") && raw.endsWith("$") && raw.length > 2) ||
-        /^\\(frac|dfrac|sqrt|sum|int|prod|partial|nabla|infty|boxed)\b/.test(raw))
-    ) {
-      const math = raw.replace(/^\$+|\$+$/g, "").trim();
-      const rendered = renderKatexMarkup(math, false);
-      if (rendered) return rendered;
-    }
-
     return (
       <code
         className="bg-white/65 dark:bg-black/45 text-on-surface px-1.5 py-0.5 rounded-md text-[13px] font-mono border border-white/20 break-words"
@@ -256,18 +260,18 @@ const memoizedComponents: Components = {
     );
   },
   a: ({ href, children, ...rest }: AnchorHTMLAttributes<HTMLAnchorElement>) => {
-    const isDownload = typeof href === "string" && (
-      href.startsWith('/api/download/') ||
-      (typeof window !== "undefined" && href.startsWith(window.location.origin + '/api/download/'))
+    const safeDownloadUrl = getSafeDownloadUrl(
+      href,
+      typeof window !== "undefined" ? window.location.origin : "https://kaori.local"
     );
-    if (isDownload) {
+    if (safeDownloadUrl) {
       const handleDownload = async (e: React.MouseEvent) => {
         e.preventDefault();
         const btn = e.currentTarget as HTMLElement;
         btn.style.opacity = "0.5";
         btn.style.pointerEvents = "none";
         try {
-          const resp = await fetch(href!, { credentials: "same-origin" });
+          const resp = await fetch(safeDownloadUrl, { credentials: "same-origin" });
           if (!resp.ok) throw new Error(`Download failed (${resp.status})`);
           const blob = await resp.blob();
           // Extract filename from Content-Disposition header or link text
@@ -327,6 +331,9 @@ export const MessageRow = memo((
     copyMessage,
     streamingThinking,
     onRegenerate,
+    isSpeaking,
+    isLoadingVoice,
+    onToggleSpeak,
   }: {
     msg: ChatMessage;
     isEditing: boolean;
@@ -338,6 +345,9 @@ export const MessageRow = memo((
     copyMessage: (id: string, text: string) => void;
     streamingThinking?: string;
     onRegenerate?: (messageId: string) => void;
+    isSpeaking?: boolean;
+    isLoadingVoice?: boolean;
+    onToggleSpeak?: (id: string, text: string) => void;
   }) => {
   const processedContent = useMemo(() => preprocessMarkdown(msg.content), [msg.content]);
 
@@ -432,14 +442,15 @@ export const MessageRow = memo((
           {(msg.content || streamingThinking || msg.thinking || (msg.toolResults && msg.toolResults.length > 0)) && (
             <div className="flex flex-col">
               <div className="flex-1 min-w-0">
-                {/* Standalone tool results only when there is no thinking block */}
-                {!streamingThinking && !msg.thinking && msg.toolResults && msg.toolResults.length > 0 && (
+                {/* Render tool result cards outside ThinkingBlock so they stay visible after thinking collapses */}
+                {msg.toolResults && msg.toolResults.length > 0 && (
                   <div className="mb-2 space-y-1">
                     {msg.toolResults.map((tr, i) => (
                       <ToolResultCard
                         key={`${msg.id}-tr-${i}`}
                         toolName={tr.toolName}
                         result={typeof tr.result === "string" ? tr.result : JSON.stringify(tr.result)}
+                        input={tr.input}
                       />
                     ))}
                   </div>
@@ -452,7 +463,6 @@ export const MessageRow = memo((
                       <ThinkingBlock
                         content={streamingThinking || msg.thinking || ""}
                         isStreaming={!!streamingThinking}
-                        toolResults={msg.toolResults}
                       />
                     )}
                     <div className="prose dark:prose-invert max-w-none">
@@ -470,12 +480,12 @@ export const MessageRow = memo((
             </div>
           )}
 
-          {/* Copy button */}
+          {/* Copy & Voice buttons */}
           {msg.id !== "__streaming__" && msg.content && (
-            <div>
+            <div className="mt-2 flex items-center gap-3">
               <button
                 onClick={() => copyMessage(msg.id, msg.content)}
-                className="mt-2 flex items-center gap-1 text-xs text-secondary hover:text-on-surface opacity-60 sm:opacity-0 sm:group-hover:opacity-100 hover-lift active-press"
+                className="flex items-center gap-1 text-xs text-secondary hover:text-on-surface opacity-60 sm:opacity-0 sm:group-hover:opacity-100 hover-lift active-press"
               >
                 {isCopied ? (
                   <>
@@ -489,6 +499,35 @@ export const MessageRow = memo((
                   </>
                 )}
               </button>
+              {onToggleSpeak && (
+                <button
+                  type="button"
+                  onClick={() => onToggleSpeak(msg.id, msg.content)}
+                  className={`flex items-center gap-1 text-xs hover-lift active-press transition-opacity cursor-pointer ${
+                    isSpeaking || isLoadingVoice
+                      ? "text-primary opacity-100 font-medium"
+                      : "text-secondary hover:text-on-surface opacity-85 hover:opacity-100"
+                  }`}
+                  title={isSpeaking ? "Stop Kaori voice" : "Listen to Kaori"}
+                >
+                  {isLoadingVoice ? (
+                    <>
+                      <Loader2 size={12} className="animate-spin" />
+                      Speaking…
+                    </>
+                  ) : isSpeaking ? (
+                    <>
+                      <Square size={11} className="fill-current" />
+                      Stop
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 size={12} />
+                      Listen
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           )}
 
@@ -518,18 +557,55 @@ export const MessageRow = memo((
     </div>
   );
 }, (prevProps, nextProps) => {
+  const filesEqual = (a?: UploadFile[], b?: UploadFile[]) => {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (
+        a[i].url !== b[i].url ||
+        a[i].data !== b[i].data ||
+        a[i].name !== b[i].name ||
+        a[i].type !== b[i].type ||
+        a[i].detail !== b[i].detail
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const toolResultsEqual = (a?: ToolResultData[], b?: ToolResultData[]) => {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (
+        a[i].toolName !== b[i].toolName ||
+        a[i].result !== b[i].result ||
+        a[i].input !== b[i].input
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
   return (
+    prevProps.msg.id === nextProps.msg.id &&
     prevProps.msg.content === nextProps.msg.content &&
     prevProps.isEditing === nextProps.isEditing &&
     (prevProps.isEditing ? prevProps.editText === nextProps.editText : true) &&
     prevProps.isCopied === nextProps.isCopied &&
+    prevProps.isSpeaking === nextProps.isSpeaking &&
+    prevProps.isLoadingVoice === nextProps.isLoadingVoice &&
     prevProps.streamingThinking === nextProps.streamingThinking &&
     prevProps.msg.stopped === nextProps.msg.stopped &&
     prevProps.msg.error === nextProps.msg.error &&
     prevProps.msg.retryable === nextProps.msg.retryable &&
     prevProps.msg.thinking === nextProps.msg.thinking &&
-    prevProps.msg.files?.length === nextProps.msg.files?.length &&
-    prevProps.msg.toolResults?.length === nextProps.msg.toolResults?.length
+    filesEqual(prevProps.msg.files, nextProps.msg.files) &&
+    toolResultsEqual(prevProps.msg.toolResults, nextProps.msg.toolResults) &&
+    prevProps.onEditSubmit === nextProps.onEditSubmit &&
+    prevProps.onRegenerate === nextProps.onRegenerate &&
+    prevProps.onToggleSpeak === nextProps.onToggleSpeak &&
+    prevProps.copyMessage === nextProps.copyMessage
   );
 });
 MessageRow.displayName = "MessageRow";

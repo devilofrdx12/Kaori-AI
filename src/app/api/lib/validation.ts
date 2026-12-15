@@ -31,7 +31,7 @@ const MODEL_THINKING_CAPS: Record<string, readonly ThinkingCap[]> = {
 };
 
 const DEFAULT_THINKING_CAPS: Record<string, ThinkingCap> = {
-  "gemini-4-hydrogen": "high",
+  "gemini-4-hydrogen": "low",
 };
 
 export class InputValidationError extends Error {
@@ -276,6 +276,6 @@ export function validateUploadFiles(files: unknown): ValidatedUploadFile[] {
       throw new Error("Combined upload is too large");
     }
 
-    return { name, type, data, detail };
+    return { name, type, data: base64Data, detail };
   });
 }

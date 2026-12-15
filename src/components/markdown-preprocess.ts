@@ -59,8 +59,9 @@ const SAFE_HTML_TAGS = new Set([
   "var",
 ]);
 
-const HTML_TAG_CANDIDATE_REGEX = /<(\/?)([A-Za-z][A-Za-z0-9_:-]*)(\s[^>\n]*?)?(\s*\/?)>/g;
+const HTML_TAG_CANDIDATE_REGEX = /<(\/?)([A-Za-z][A-Za-z0-9_:-]*)(\s[^<>]*?)?(\s*\/?)>/g;
 const VALID_HTML_ATTRS_REGEX = /^(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*$/;
+const VOID_SAFE_HTML_TAGS = new Set(["br", "hr", "img"]);
 
 function isValidHtmlTagSyntax(tagName: string, attrs: string | undefined): boolean {
   if (!SAFE_HTML_TAGS.has(tagName.toLowerCase())) return false;
@@ -71,14 +72,36 @@ function isValidHtmlTagSyntax(tagName: string, attrs: string | undefined): boole
 function escapeUnsafeHtmlAndGenerics(text: string): string {
   return text.replace(
     HTML_TAG_CANDIDATE_REGEX,
-    (full, closingSlash: string, tagName: string, attrs: string | undefined, selfClose: string) => {
-      if (tagName.toLowerCase() === "br" && !closingSlash && (!attrs || !attrs.trim())) {
+    (
+      full,
+      closingSlash: string,
+      tagName: string,
+      attrs: string | undefined,
+      selfClose: string,
+      offset: number
+    ) => {
+      const lowerTag = tagName.toLowerCase();
+      if (lowerTag === "br" && !closingSlash && (!attrs || !attrs.trim())) {
         return "<br />";
       }
+      // Escape generic type syntax attached to an identifier (e.g. Vec<u>, Box<i>, List<s>)
+      const prevChar = offset > 0 ? text[offset - 1] : "";
+      if (!closingSlash && !VOID_SAFE_HTML_TAGS.has(lowerTag) && /[A-Za-z0-9_:]/.test(prevChar)) {
+        return `&lt;${full.slice(1, -1)}&gt;`;
+      }
       if (!closingSlash && isValidHtmlTagSyntax(tagName, attrs)) {
+        // If it's a non-void, non-self-closing safe tag without a matching closing tag later in prose, escape it
+        // (prevents unclosed inline generic fragments like `Vec <u>` from formatting the rest of the message)
+        if (!VOID_SAFE_HTML_TAGS.has(lowerTag) && !selfClose.trim()) {
+          const rest = text.slice(offset + full.length);
+          const hasClosingTag = new RegExp(`</${tagName}\\s*>`, "i").test(rest);
+          if (!hasClosingTag) {
+            return `&lt;${full.slice(1, -1)}&gt;`;
+          }
+        }
         return full;
       }
-      if (closingSlash && SAFE_HTML_TAGS.has(tagName.toLowerCase()) && (!attrs || !attrs.trim()) && !selfClose) {
+      if (closingSlash && SAFE_HTML_TAGS.has(lowerTag) && (!attrs || !attrs.trim()) && !selfClose) {
         return full;
       }
       return `&lt;${full.slice(1, -1)}&gt;`;
@@ -330,12 +353,31 @@ function normalizeDelimitersAndProtectMath(text: string): {
   return { output: out, mathPlaceholders };
 }
 
+function looksLikeInlineLatexContent(inner: string): boolean {
+  const trimmed = inner.trim();
+  if (!trimmed) return false;
+  // Never unwrap shell/template variables or single identifiers like `$foo$`, `$PATH$`, `$my_var$`, or `$50$`
+  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(trimmed)) return false;
+  if (/^[A-Za-z]{2,}_[A-Za-z0-9_]+$/.test(trimmed)) return false;
+  if (/^\d[\d,.]*$/.test(trimmed)) return false;
+  if (/\\(?:[A-Za-z]{2,})|[=^]/.test(trimmed)) return true;
+  if (/(?:[A-Za-z0-9)\]}])_(?:\{[^}]+\}|[A-Za-z0-9])/.test(trimmed)) return true;
+  if (/\s[+\-*/<>]\s/.test(trimmed)) return true;
+  return false;
+}
+
 function unbacktickInlineMath(code: string): string | null {
   const trimmed = code.trim();
   if (!trimmed) return null;
+  if (/^\$\$[\s\S]+\$\$$/.test(trimmed) && trimmed.length > 4) {
+    const inner = trimmed.slice(2, -2);
+    return looksLikeInlineLatexContent(inner) ? trimmed : null;
+  }
+  if (/^\$[^$\n]+\$$/.test(trimmed) && trimmed.length > 2) {
+    const inner = trimmed.slice(1, -1);
+    return looksLikeInlineLatexContent(inner) ? trimmed : null;
+  }
   if (
-    (/^\$\$[\s\S]+\$\$$/.test(trimmed) && trimmed.length > 4) ||
-    (/^\$[^$\n]+\$$/.test(trimmed) && trimmed.length > 2) ||
     /^\\\[[\s\S]+\\\]$/.test(trimmed) ||
     /^\\\([\s\S]+\\\)$/.test(trimmed)
   ) {

@@ -2,20 +2,33 @@ export function createReasoningSummaryParser(
   onSummary: (text: string) => void,
   onAnswer: (text: string) => void
 ) {
-  const OPEN_TAGS = ["<reasoning_summary>", "<think>", "<thought>", "<reasoning>"];
-  const CLOSE_TAGS = ["</reasoning_summary>", "</think>", "</thought>", "</reasoning>"];
-  const ANSWER_OPEN_TAGS = ["<final_answer>", "<answer>"];
-  const ANSWER_CLOSE_TAGS = ["</final_answer>", "</answer>"];
+  const OPEN_TAGS = ["<reasoning_summary>", "<think>", "<thought>", "<reasoning>"] as const;
+  const CLOSE_TAGS = ["</reasoning_summary>", "</think>", "</thought>", "</reasoning>"] as const;
+  const CLOSE_TAG_BY_OPEN: Record<string, string> = {
+    "<reasoning_summary>": "</reasoning_summary>",
+    "<think>": "</think>",
+    "<thought>": "</thought>",
+    "<reasoning>": "</reasoning>",
+  };
+  const ANSWER_OPEN_TAGS = ["<final_answer>", "<answer>"] as const;
+  const ANSWER_CLOSE_TAGS = ["</final_answer>", "</answer>"] as const;
 
-  let phase: "prefix" | "summary" | "answer_prefix" | "answer" | "passthrough" | "done" = "prefix";
+  let phase: "prefix" | "summary" | "answer_prefix" | "answer" | "passthrough" = "prefix";
   let activeCloseTag = "</reasoning_summary>";
+  let activeAnswerCloseTag = "</final_answer>";
   let buffer = "";
 
-  const emitBeforePartialMarker = (marker: string, emit: (text: string) => void) => {
+  const emitBeforePartialMarkers = (markers: readonly string[], emit: (text: string) => void) => {
     const lowerBuffer = buffer.toLowerCase();
-    const lowerMarker = marker.toLowerCase();
-    let held = Math.min(buffer.length, marker.length - 1);
-    while (held > 0 && !lowerMarker.startsWith(lowerBuffer.slice(-held))) held -= 1;
+    const maxLen = Math.max(...markers.map((marker) => marker.length));
+    let held = Math.min(buffer.length, maxLen - 1);
+    while (held > 0) {
+      const suffix = lowerBuffer.slice(-held);
+      if (markers.some((marker) => marker.toLowerCase().startsWith(suffix))) {
+        break;
+      }
+      held -= 1;
+    }
     const safeLength = buffer.length - held;
     if (safeLength > 0) emit(buffer.slice(0, safeLength));
     buffer = buffer.slice(safeLength);
@@ -34,25 +47,23 @@ export function createReasoningSummaryParser(
           return;
         }
 
+        const lowerTrimmed = trimmed.toLowerCase();
         let matchedTag: string | null = null;
         let isPartial = false;
         for (const tag of OPEN_TAGS) {
-          if (trimmed.startsWith(tag)) {
+          if (lowerTrimmed.startsWith(tag)) {
             matchedTag = tag;
             break;
           }
-          if (tag.startsWith(trimmed)) {
+          if (tag.startsWith(lowerTrimmed)) {
             isPartial = true;
           }
         }
 
         if (matchedTag) {
-          const tagIdx = buffer.indexOf(matchedTag);
+          const tagIdx = buffer.toLowerCase().indexOf(matchedTag);
           buffer = buffer.slice(tagIdx + matchedTag.length);
-          if (matchedTag === "<think>") activeCloseTag = "</think>";
-          else if (matchedTag === "<thought>") activeCloseTag = "</thought>";
-          else if (matchedTag === "<reasoning>") activeCloseTag = "</reasoning>";
-          else activeCloseTag = "</reasoning_summary>";
+          activeCloseTag = CLOSE_TAG_BY_OPEN[matchedTag] || "</reasoning_summary>";
           phase = "summary";
           continue;
         }
@@ -66,7 +77,8 @@ export function createReasoningSummaryParser(
       }
 
       if (phase === "summary") {
-        const closeAt = buffer.indexOf(activeCloseTag);
+        const lowerBuffer = buffer.toLowerCase();
+        const closeAt = lowerBuffer.indexOf(activeCloseTag);
         if (closeAt >= 0) {
           onSummary(buffer.slice(0, closeAt));
           buffer = buffer.slice(closeAt + activeCloseTag.length);
@@ -77,7 +89,7 @@ export function createReasoningSummaryParser(
         let otherCloseAt = -1;
         let matchedOtherCloseTag = "";
         for (const ct of CLOSE_TAGS) {
-          const idx = buffer.indexOf(ct);
+          const idx = lowerBuffer.indexOf(ct);
           if (idx >= 0 && (otherCloseAt === -1 || idx < otherCloseAt)) {
             otherCloseAt = idx;
             matchedOtherCloseTag = ct;
@@ -90,7 +102,7 @@ export function createReasoningSummaryParser(
           continue;
         }
 
-        emitBeforePartialMarker(activeCloseTag, onSummary);
+        emitBeforePartialMarkers(CLOSE_TAGS, onSummary);
         return;
       }
 
@@ -104,21 +116,23 @@ export function createReasoningSummaryParser(
           return;
         }
 
+        const lowerTrimmed = trimmed.toLowerCase();
         let matchedAnswerTag: string | null = null;
         let isPartial = false;
         for (const tag of ANSWER_OPEN_TAGS) {
-          if (trimmed.startsWith(tag)) {
+          if (lowerTrimmed.startsWith(tag)) {
             matchedAnswerTag = tag;
             break;
           }
-          if (tag.startsWith(trimmed)) {
+          if (tag.startsWith(lowerTrimmed)) {
             isPartial = true;
           }
         }
 
         if (matchedAnswerTag) {
-          const tagIdx = buffer.indexOf(matchedAnswerTag);
+          const tagIdx = buffer.toLowerCase().indexOf(matchedAnswerTag);
           buffer = buffer.slice(tagIdx + matchedAnswerTag.length);
+          activeAnswerCloseTag = matchedAnswerTag === "<answer>" ? "</answer>" : "</final_answer>";
           phase = "answer";
           continue;
         }
@@ -132,38 +146,51 @@ export function createReasoningSummaryParser(
       }
 
       if (phase === "answer") {
+        const lowerBuffer = buffer.toLowerCase();
         let closeAt = -1;
+        let matchedCloseTag = "";
         for (const tag of ANSWER_CLOSE_TAGS) {
-          const idx = buffer.indexOf(tag);
+          const idx = lowerBuffer.indexOf(tag);
           if (idx >= 0 && (closeAt === -1 || idx < closeAt)) {
             closeAt = idx;
+            matchedCloseTag = tag;
           }
         }
 
         if (closeAt >= 0) {
           onAnswer(buffer.slice(0, closeAt));
-          buffer = "";
-          phase = "done";
-          return;
+          buffer = buffer.slice(closeAt + matchedCloseTag.length);
+          phase = "passthrough";
+          continue;
         }
 
-        emitBeforePartialMarker("</final_answer>", onAnswer);
+        emitBeforePartialMarkers([activeAnswerCloseTag], onAnswer);
         return;
       }
 
       if (phase === "passthrough") {
-        const thinkIdx = buffer.toLowerCase().indexOf("<think>");
-        if (thinkIdx >= 0) {
-          if (thinkIdx > 0) {
-            onAnswer(buffer.slice(0, thinkIdx));
+        const lowerBuffer = buffer.toLowerCase();
+        let earliestIdx = -1;
+        let matchedTag = "";
+        for (const tag of OPEN_TAGS) {
+          const idx = lowerBuffer.indexOf(tag);
+          if (idx >= 0 && (earliestIdx === -1 || idx < earliestIdx)) {
+            earliestIdx = idx;
+            matchedTag = tag;
           }
-          buffer = buffer.slice(thinkIdx + "<think>".length);
-          activeCloseTag = "</think>";
+        }
+
+        if (earliestIdx >= 0) {
+          if (earliestIdx > 0) {
+            onAnswer(buffer.slice(0, earliestIdx));
+          }
+          buffer = buffer.slice(earliestIdx + matchedTag.length);
+          activeCloseTag = CLOSE_TAG_BY_OPEN[matchedTag] || "</think>";
           phase = "summary";
           continue;
         }
 
-        emitBeforePartialMarker("<think>", onAnswer);
+        emitBeforePartialMarkers(OPEN_TAGS, onAnswer);
         return;
       }
 
@@ -176,7 +203,7 @@ export function createReasoningSummaryParser(
     flush() {
       if (!buffer) return;
       if (phase === "summary") onSummary(buffer);
-      else if (phase !== "done") onAnswer(buffer);
+      else onAnswer(buffer);
       buffer = "";
     },
   };

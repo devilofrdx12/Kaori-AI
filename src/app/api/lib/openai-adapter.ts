@@ -1,6 +1,19 @@
 import { KaoriMessage, KaoriTool } from "./core-types";
 import { logger } from "./logger";
 
+function extractStreamErrorMessage(parsed: unknown): string | null {
+  const events = Array.isArray(parsed) ? parsed : [parsed];
+  for (const event of events) {
+    if (event && typeof event === "object" && "error" in event && (event as any).error) {
+      const err = (event as any).error;
+      if (typeof err === "string") return err;
+      if (typeof err === "object" && typeof err.message === "string") return err.message;
+      return "Unknown provider stream error";
+    }
+  }
+  return null;
+}
+
 async function verifyStreamStart(response: Response): Promise<ReadableStream<Uint8Array>> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Provider returned an empty response body");
@@ -8,6 +21,18 @@ async function verifyStreamStart(response: Response): Promise<ReadableStream<Uin
   const chunks: Uint8Array[] = [];
   const decoder = new TextDecoder();
   let buffer = "";
+
+  const checkLineForStreamStart = (line: string): boolean => {
+    if (!line.startsWith("data:")) return false;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") return false;
+    const parsed = JSON.parse(data);
+    const errMsg = extractStreamErrorMessage(parsed);
+    if (errMsg) {
+      throw new Error(`Provider stream error: ${errMsg}`);
+    }
+    return true;
+  };
 
   while (true) {
     const { done, value } = await reader.read();
@@ -19,15 +44,8 @@ async function verifyStreamStart(response: Response): Promise<ReadableStream<Uin
     buffer = lines.pop() || "";
 
     for (const line of lines) {
-      if (!line.startsWith("data: ")) continue;
-      const data = line.slice(6).trim();
-      if (!data || data === "[DONE]") continue;
-
       try {
-        const event = JSON.parse(data);
-        if (event?.error?.message) {
-          throw new Error(`Provider stream error: ${event.error.message}`);
-        }
+        if (!checkLineForStreamStart(line)) continue;
       } catch (error) {
         if (error instanceof SyntaxError) continue;
         await reader.cancel().catch(() => {});
@@ -49,6 +67,26 @@ async function verifyStreamStart(response: Response): Promise<ReadableStream<Uin
           }
         },
       });
+    }
+  }
+
+  buffer += decoder.decode();
+  const trailing = buffer.trim();
+  if (trailing) {
+    try {
+      for (const line of buffer.split("\n")) {
+        checkLineForStreamStart(line);
+      }
+      if (trailing.startsWith("[") || trailing.startsWith("{")) {
+        const errMsg = extractStreamErrorMessage(JSON.parse(trailing));
+        if (errMsg) {
+          throw new Error(`Provider stream error: ${errMsg}`);
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) {
+        throw error;
+      }
     }
   }
 
@@ -101,9 +139,17 @@ function withIdleTimeout(
   });
 }
 
+export type ConvertMessagesOptions = {
+  omitImageDetail?: boolean;
+};
+
 // Convert Kaori messages to OpenAI format
-export function convertMessages(messages: KaoriMessage[]) {
+export function convertMessages(
+  messages: KaoriMessage[],
+  options?: ConvertMessagesOptions
+) {
   const openAiMessages: any[] = [];
+  const omitImageDetail = Boolean(options?.omitImageDetail);
   
   for (const msg of messages) {
     if (typeof msg.content === "string") {
@@ -118,12 +164,19 @@ export function convertMessages(messages: KaoriMessage[]) {
           contentArray.push({ type: "text", text: block.text });
         } else if (block.type === "image" && block.source) {
           hasImage = true;
+          const imageUrl: { url: string; detail?: "low" | "high" | "auto" } = {
+            url: `data:${block.source.media_type};base64,${block.source.data}`,
+          };
+          if (!omitImageDetail) {
+            imageUrl.detail = block.source.detail === "fast"
+              ? "low"
+              : block.source.detail === "high"
+              ? "high"
+              : "auto";
+          }
           contentArray.push({
             type: "image_url",
-            image_url: {
-              url: `data:${block.source.media_type};base64,${block.source.data}`,
-              detail: block.source.detail === "fast" ? "low" : block.source.detail === "high" ? "high" : "auto",
-            }
+            image_url: imageUrl,
           });
         } else if (block.type === "tool_use") {
           const tc: any = {
@@ -176,6 +229,8 @@ export async function streamOpenAiCompatible({
   messages,
   system,
   tools,
+  toolChoice,
+  omitImageDetail,
   maxTokens = 4096,
   extraHeaders,
   extraBody,
@@ -187,12 +242,19 @@ export async function streamOpenAiCompatible({
   messages: KaoriMessage[];
   system?: string;
   tools?: KaoriTool[];
+  toolChoice?: "auto" | "none";
+  omitImageDetail?: boolean;
   maxTokens?: number;
   extraHeaders?: Record<string, string>;
   extraBody?: Record<string, unknown>;
   signal?: AbortSignal;
 } = {} as any): Promise<Response> {
-  const openAiMessages = convertMessages(messages);
+  const shouldOmitImageDetail = omitImageDetail ?? (
+    typeof apiUrl === "string" && apiUrl.includes("generativelanguage.googleapis.com")
+  );
+  const openAiMessages = convertMessages(messages, {
+    omitImageDetail: shouldOmitImageDetail,
+  });
 
   if (system) {
     openAiMessages.unshift({ role: "system", content: system });
@@ -218,7 +280,7 @@ export async function streamOpenAiCompatible({
 
   if (openAiTools && openAiTools.length > 0) {
     body.tools = openAiTools;
-    body.tool_choice = "auto";
+    body.tool_choice = toolChoice ?? "auto";
   }
 
   const headers: Record<string, string> = {
@@ -298,95 +360,324 @@ export async function streamOpenAiCompatible({
   });
 }
 
+function mergeExtraContent(
+  base?: Record<string, unknown>,
+  incoming?: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  if (!base && !incoming) return undefined;
+  if (!base) return { ...incoming };
+  if (!incoming) return { ...base };
+  const merged: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(incoming)) {
+    const existing = merged[key];
+    if (
+      existing &&
+      typeof existing === "object" &&
+      !Array.isArray(existing) &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      merged[key] = {
+        ...(existing as Record<string, unknown>),
+        ...(value as Record<string, unknown>),
+      };
+    } else {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+function createThoughtStreamSplitter() {
+  const OPEN_TAG = "<thought>";
+  const CLOSE_TAG = "</thought>";
+  let inThought = false;
+  let buffer = "";
+
+  const emitBeforePartialMarker = (marker: string, emit: (text: string) => void) => {
+    const lowerBuffer = buffer.toLowerCase();
+    let held = Math.min(buffer.length, marker.length - 1);
+    while (held > 0 && !marker.startsWith(lowerBuffer.slice(-held))) held -= 1;
+    const safeLength = buffer.length - held;
+    if (safeLength > 0) emit(buffer.slice(0, safeLength));
+    buffer = buffer.slice(safeLength);
+  };
+
+  return {
+    push(chunk: string, onThought: (text: string) => void, onText: (text: string) => void) {
+      buffer += chunk;
+      while (buffer) {
+        const lowerBuffer = buffer.toLowerCase();
+        if (!inThought) {
+          const openIdx = lowerBuffer.indexOf(OPEN_TAG);
+          if (openIdx >= 0) {
+            if (openIdx > 0) onText(buffer.slice(0, openIdx));
+            buffer = buffer.slice(openIdx + OPEN_TAG.length);
+            inThought = true;
+            continue;
+          }
+          emitBeforePartialMarker(OPEN_TAG, onText);
+          return;
+        }
+
+        const closeIdx = lowerBuffer.indexOf(CLOSE_TAG);
+        if (closeIdx >= 0) {
+          if (closeIdx > 0) onThought(buffer.slice(0, closeIdx));
+          buffer = buffer.slice(closeIdx + CLOSE_TAG.length);
+          inThought = false;
+          continue;
+        }
+        emitBeforePartialMarker(CLOSE_TAG, onThought);
+        return;
+      }
+    },
+    flush(onThought: (text: string) => void, onText: (text: string) => void) {
+      if (!buffer) return;
+      if (inThought) onThought(buffer);
+      else onText(buffer);
+      buffer = "";
+    },
+  };
+}
+
 export function createOpenAiToAnthropicTransform(): TransformStream<Uint8Array, Uint8Array> {
   let buffer = "";
   let hasToolCalls = false;
   let lastToolCallIndex = 0;
+  let pendingDeltaExtra: Record<string, unknown> | undefined;
+  const toolCallsByIndex = new Map<number, {
+    id?: string;
+    name?: string;
+    started: boolean;
+    pendingArgs: string[];
+    pendingExtra?: Record<string, unknown>;
+  }>();
+  const thoughtSplitter = createThoughtStreamSplitter();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
 
+  const emitThinking = (controller: TransformStreamDefaultController<Uint8Array>, text: string) => {
+    if (!text) return;
+    controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+      type: "thinking_delta",
+      text
+    })}\n\n`));
+  };
+
+  const emitText = (controller: TransformStreamDefaultController<Uint8Array>, text: string) => {
+    if (!text) return;
+    controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+      type: "content_block_delta",
+      delta: { type: "text_delta", text }
+    })}\n\n`));
+  };
+
   const processLine = (line: string, controller: TransformStreamDefaultController<Uint8Array>) => {
-    if (!line.startsWith("data: ")) return;
-    const data = line.slice(6).trim();
+    if (!line.startsWith("data:")) return;
+    const data = line.slice(5).trim();
     if (!data) return;
     if (data === "[DONE]") {
+      thoughtSplitter.flush(
+        (text) => emitThinking(controller, text),
+        (text) => emitText(controller, text)
+      );
       controller.enqueue(encoder.encode("data: [DONE]\n\n"));
       return;
     }
 
     try {
-      const event = JSON.parse(data);
-      if (event?.error) {
-        controller.error(new Error("The AI provider stopped responding. Please retry."));
-        return;
-      }
-      const delta = event.choices?.[0]?.delta;
-      const finishReason = event.choices?.[0]?.finish_reason;
+      const parsed = JSON.parse(data);
+      const events = Array.isArray(parsed) ? parsed : [parsed];
+      for (const event of events) {
+        if (!event || typeof event !== "object") continue;
+        if (event.error) {
+          controller.error(new Error("The AI provider stopped responding. Please retry."));
+          return;
+        }
+        const delta = event.choices?.[0]?.delta;
+        const finishReason = event.choices?.[0]?.finish_reason;
 
-      if (delta?.reasoning_content) {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-          type: "thinking_delta",
-          text: delta.reasoning_content
-        })}\n\n`));
-      }
+        const reasoningChunk = delta?.reasoning_content ?? delta?.reasoning;
+        if (typeof reasoningChunk === "string" && reasoningChunk.length > 0) {
+          emitThinking(controller, reasoningChunk);
+        }
 
-      if (delta?.content) {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-          type: "content_block_delta",
-          delta: { type: "text_delta", text: delta.content }
-        })}\n\n`));
-      }
+        if (typeof delta?.content === "string" && delta.content.length > 0) {
+          thoughtSplitter.push(
+            delta.content,
+            (text) => emitThinking(controller, text),
+            (text) => emitText(controller, text)
+          );
+        }
 
-      if (delta?.tool_calls && delta.tool_calls.length > 0) {
-        hasToolCalls = true;
-        for (const tc of delta.tool_calls) {
-          const tcIndex = typeof tc.index === "number" ? tc.index : lastToolCallIndex;
-          lastToolCallIndex = tcIndex;
-
-          if (tc.function?.name) {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-              type: "content_block_start",
-              index: tcIndex,
-              content_block: {
-                type: "tool_use",
-                id: tc.id || `call_${Date.now()}_${tcIndex}`,
-                name: tc.function.name,
-                ...(tc.extra_content ? { extra_content: tc.extra_content } : {})
+        if (delta?.tool_calls && delta.tool_calls.length > 0) {
+          hasToolCalls = true;
+          for (const tc of delta.tool_calls) {
+            let tcIndex = typeof tc.index === "number" ? tc.index : lastToolCallIndex;
+            if (typeof tc.index !== "number") {
+              const existing = toolCallsByIndex.get(tcIndex);
+              if (existing?.started && tc.id && existing.id && tc.id !== existing.id) {
+                tcIndex = lastToolCallIndex + 1;
               }
-            })}\n\n`));
-          }
-          if (tc.extra_content && !tc.function?.name) {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-              type: "content_block_extra",
-              index: tcIndex,
-              extra_content: tc.extra_content
-            })}\n\n`));
-          }
-          if (tc.function?.arguments) {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-              type: "content_block_delta",
-              index: tcIndex,
-              delta: { type: "input_json_delta", partial_json: tc.function.arguments }
-            })}\n\n`));
+            }
+            lastToolCallIndex = tcIndex;
+
+            let state = toolCallsByIndex.get(tcIndex);
+            if (!state) {
+              state = { started: false, pendingArgs: [] };
+              toolCallsByIndex.set(tcIndex, state);
+            }
+
+            if (tc.id && !state.id) {
+              state.id = tc.id;
+            }
+            if (tc.function?.name && !state.name) {
+              state.name = tc.function.name;
+            }
+
+            const chunkExtra = tc.extra_content && typeof tc.extra_content === "object"
+              ? (tc.extra_content as Record<string, unknown>)
+              : undefined;
+
+            if (!state.started) {
+              if (chunkExtra) {
+                state.pendingExtra = mergeExtraContent(state.pendingExtra, chunkExtra);
+              }
+              if (pendingDeltaExtra) {
+                state.pendingExtra = mergeExtraContent(pendingDeltaExtra, state.pendingExtra);
+                pendingDeltaExtra = undefined;
+              }
+
+              if (state.name) {
+                state.started = true;
+                const resolvedId = state.id || `call_${Date.now()}_${tcIndex}`;
+                state.id = resolvedId;
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                  type: "content_block_start",
+                  index: tcIndex,
+                  content_block: {
+                    type: "tool_use",
+                    id: resolvedId,
+                    name: state.name,
+                    ...(state.pendingExtra ? { extra_content: state.pendingExtra } : {})
+                  }
+                })}\n\n`));
+                state.pendingExtra = undefined;
+
+                for (const argChunk of state.pendingArgs) {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                    type: "content_block_delta",
+                    index: tcIndex,
+                    delta: { type: "input_json_delta", partial_json: argChunk }
+                  })}\n\n`));
+                }
+                state.pendingArgs = [];
+              }
+            } else if (chunkExtra) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                type: "content_block_extra",
+                index: tcIndex,
+                extra_content: chunkExtra
+              })}\n\n`));
+            }
+
+            if (tc.function?.arguments) {
+              if (state.started) {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                  type: "content_block_delta",
+                  index: tcIndex,
+                  delta: { type: "input_json_delta", partial_json: tc.function.arguments }
+                })}\n\n`));
+              } else {
+                state.pendingArgs.push(tc.function.arguments);
+              }
+            }
           }
         }
-      }
 
-      if (finishReason) {
-        const stopReason = (finishReason === "tool_calls" || (finishReason === "stop" && hasToolCalls))
-          ? "tool_use"
-          : finishReason === "stop"
-          ? "end_turn"
-          : finishReason;
+        if (delta?.extra_content && typeof delta.extra_content === "object") {
+          const deltaExtra = delta.extra_content as Record<string, unknown>;
+          const targetState = toolCallsByIndex.get(lastToolCallIndex);
+          if (targetState?.started) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+              type: "content_block_extra",
+              index: lastToolCallIndex,
+              extra_content: deltaExtra
+            })}\n\n`));
+          } else if (targetState) {
+            targetState.pendingExtra = mergeExtraContent(targetState.pendingExtra, deltaExtra);
+          } else {
+            const startedEntry = [...toolCallsByIndex.entries()].reverse().find(([, s]) => s.started);
+            if (startedEntry) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                type: "content_block_extra",
+                index: startedEntry[0],
+                extra_content: deltaExtra
+              })}\n\n`));
+            } else {
+              pendingDeltaExtra = mergeExtraContent(pendingDeltaExtra, deltaExtra);
+            }
+          }
+        }
 
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-          type: "content_block_stop"
-        })}\n\n`));
+        if (finishReason) {
+          thoughtSplitter.flush(
+            (text) => emitThinking(controller, text),
+            (text) => emitText(controller, text)
+          );
 
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({
-          type: "message_delta",
-          delta: { stop_reason: stopReason }
-        })}\n\n`));
+          for (const [tcIndex, state] of toolCallsByIndex.entries()) {
+            if (!state.started && state.pendingArgs.length > 0) {
+              state.started = true;
+              const resolvedId = state.id || `call_${Date.now()}_${tcIndex}`;
+              state.id = resolvedId;
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                type: "content_block_start",
+                index: tcIndex,
+                content_block: {
+                  type: "tool_use",
+                  id: resolvedId,
+                  name: state.name || "unknown",
+                  ...(state.pendingExtra ? { extra_content: state.pendingExtra } : {})
+                }
+              })}\n\n`));
+              state.pendingExtra = undefined;
+              for (const argChunk of state.pendingArgs) {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                  type: "content_block_delta",
+                  index: tcIndex,
+                  delta: { type: "input_json_delta", partial_json: argChunk }
+                })}\n\n`));
+              }
+              state.pendingArgs = [];
+            }
+          }
+
+          if (pendingDeltaExtra) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+              type: "content_block_extra",
+              index: lastToolCallIndex,
+              extra_content: pendingDeltaExtra
+            })}\n\n`));
+            pendingDeltaExtra = undefined;
+          }
+
+          const stopReason = (finishReason === "tool_calls" || (finishReason === "stop" && hasToolCalls))
+            ? "tool_use"
+            : finishReason === "stop"
+            ? "end_turn"
+            : finishReason;
+
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+            type: "content_block_stop"
+          })}\n\n`));
+
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+            type: "message_delta",
+            delta: { stop_reason: stopReason }
+          })}\n\n`));
+        }
       }
     } catch {}
   };
@@ -408,6 +699,10 @@ export function createOpenAiToAnthropicTransform(): TransformStream<Uint8Array, 
           processLine(line, controller);
         }
       }
+      thoughtSplitter.flush(
+        (text) => emitThinking(controller, text),
+        (text) => emitText(controller, text)
+      );
       buffer = "";
     },
   });

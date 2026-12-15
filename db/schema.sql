@@ -217,6 +217,25 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   PRIMARY KEY (user_id, bucket)
 );
 
+-- Provider usage is recorded per call so cost controls can be tuned from
+-- observed traffic instead of only a daily aggregate.
+CREATE TABLE IF NOT EXISTS usage_events (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('chat', 'tts')),
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  input_chars INTEGER NOT NULL DEFAULT 0,
+  output_chars INTEGER NOT NULL DEFAULT 0,
+  reasoning_chars INTEGER NOT NULL DEFAULT 0,
+  tool_rounds INTEGER NOT NULL DEFAULT 0,
+  provider_calls INTEGER NOT NULL DEFAULT 1,
+  estimated_cost_usd REAL NOT NULL DEFAULT 0,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
 -- QUARTZWALL SECURITY EVENTS
 
 CREATE TABLE IF NOT EXISTS quartzwall_events (
@@ -275,6 +294,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id, done, due_at);
 CREATE INDEX IF NOT EXISTS idx_snippets_user ON snippets(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_quartzwall_events_user ON quartzwall_events(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_quartzwall_events_verdict ON quartzwall_events(user_id, verdict, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_events_user ON usage_events(user_id, created_at DESC);
 
 -- ══════════════════════════════════════════
 -- GENERATED DOCUMENTS

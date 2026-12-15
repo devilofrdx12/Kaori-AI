@@ -1,11 +1,18 @@
 import { streamOpenAiCompatible } from "./openai-adapter";
 import { KaoriMessage, KaoriTool } from "./core-types";
 
+const THINKING_NVIDIA_MODELS = new Set([
+  "nvidia/nemotron-3-ultra-550b-a55b",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+  "nvidia/llama-3.1-nemotron-70b-instruct",
+]);
+
 export async function streamNvidiaChatCompletion({
   model,
   messages,
   system,
   tools,
+  toolChoice,
   maxTokens = 4096,
   signal,
 }: {
@@ -13,6 +20,7 @@ export async function streamNvidiaChatCompletion({
   messages: KaoriMessage[];
   system?: string;
   tools?: KaoriTool[];
+  toolChoice?: "auto" | "none";
   maxTokens?: number;
   signal?: AbortSignal;
 }): Promise<Response> {
@@ -32,12 +40,17 @@ export async function streamNvidiaChatCompletion({
   const extraBody: Record<string, unknown> = {};
   const requestSignal = signal;
 
-  if (model.startsWith("deepseek-ai/") && !model.includes("flash")) {
+  if (model.startsWith("deepseek-ai/")) {
     extraBody.reasoning_effort = model.endsWith("-pro") ? "max" : "high";
-  } else if (model.includes("reasoning")) {
+  } else if (
+    THINKING_NVIDIA_MODELS.has(model) ||
+    model.includes("reasoning") ||
+    model.includes("ultra") ||
+    model.includes("nemotron")
+  ) {
     extraBody.chat_template_kwargs = { enable_thinking: true };
     extraBody.reasoning_budget = 16384;
-    maxTokens = 16384;
+    maxTokens = Math.max(maxTokens, 16384);
   }
   return await streamOpenAiCompatible({
     apiUrl: "https://integrate.api.nvidia.com/v1/chat/completions",
@@ -46,6 +59,7 @@ export async function streamNvidiaChatCompletion({
     messages,
     system,
     tools,
+    toolChoice,
     maxTokens,
     extraBody,
     signal: requestSignal,

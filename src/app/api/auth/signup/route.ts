@@ -20,6 +20,21 @@ import {
 import { logger } from "../../lib/logger";
 import { readJsonBodyWithLimit, RequestBodyError } from "../../lib/request-body";
 
+function isUniqueConstraintError(err: unknown, depth = 0): boolean {
+  if (!err || typeof err !== "object" || depth > 4) return false;
+  const record = err as { code?: unknown; message?: unknown; cause?: unknown };
+  const code = typeof record.code === "string" ? record.code : "";
+  const message = typeof record.message === "string" ? record.message : "";
+  if (
+    code === "SQLITE_CONSTRAINT_UNIQUE" ||
+    code === "SQLITE_CONSTRAINT" ||
+    /unique constraint failed|sqlite_constraint_unique/i.test(message)
+  ) {
+    return true;
+  }
+  return record.cause ? isUniqueConstraintError(record.cause, depth + 1) : false;
+}
+
 
 export async function POST(req: NextRequest) {
   try {
@@ -68,12 +83,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const user = await createUser({
-      id: uuid(),
-      name,
-      email,
-      password_hash: passwordHash,
-    });
+    let user;
+    try {
+      user = await createUser({
+        id: uuid(),
+        name,
+        email,
+        password_hash: passwordHash,
+      });
+    } catch (createErr) {
+      if (isUniqueConstraintError(createErr)) {
+        return NextResponse.json(
+          { error: "An account with this email already exists. Please log in instead." },
+          { status: 409 }
+        );
+      }
+      throw createErr;
+    }
 
     // Issue tokens
     const sessionId = crypto.randomUUID();

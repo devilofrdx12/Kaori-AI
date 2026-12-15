@@ -96,7 +96,7 @@ If the user asks to send a message, append the URL-encoded message to the scheme
 - Email: \`mailto:?body=Hello%20there\`
 (The app will open and prompt the user to pick a contact to send the message to, unless a phone number/contact is already in the URL).
 
-For apps NOT in this list, use the generic protocol format appname:// and provide the official HTTPS website as the fallback.`,
+Only apps listed in KNOWN APP DEEP LINKS above are supported. Do NOT invent custom schemes (such as appname://) for unlisted apps; if an app is not listed above, tell the user that direct launch is only supported for the listed apps and provide the official HTTPS website link in text instead.`,
     input_schema: {
       type: "object" as const,
       properties: {
@@ -160,7 +160,7 @@ For apps NOT in this list, use the generic protocol format appname:// and provid
   },
   {
     name: "create_document",
-    description: "Create and offer a downloadable document (PDF, Word, Markdown, HTML, JS, CSS, JSON) for the user. Use this when the user asks you to write a report, essay, code file, or any content and provide it as a file. The tool will return a clickable download link that you MUST include in your final response to the user.",
+    description: "Create and offer a downloadable document (PDF, Word, Markdown, HTML, CSS, JS, TS, TSX, JSX, JSON) for the user. Use this when the user asks you to write a report, essay, code file, or any content and provide it as a file. The tool will return a clickable download link that you MUST include in your final response to the user.",
     input_schema: {
       type: "object" as const,
       properties: {
@@ -170,6 +170,7 @@ For apps NOT in this list, use the generic protocol format appname:// and provid
         },
         format: {
           type: "string",
+          enum: ["pdf", "docx", "md", "html", "css", "js", "ts", "tsx", "jsx", "json"],
           description: "The format of the document. Must be exactly 'pdf', 'docx', 'md', 'html', 'css', 'js', 'ts', 'tsx', 'jsx', or 'json'.",
         },
         content: {

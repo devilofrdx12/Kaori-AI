@@ -1,14 +1,34 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import MessageArea from "./message-area";
 import ChatInput from "./chat-input";
-import { ChatMessage, DEFAULT_THINKING_CAP, type ChatFeatureMode, type ImageDetail, type ThinkingCap, type ToolResultData, type UploadFile } from "./types";
+import {
+  ChatMessage,
+  DEFAULT_THINKING_CAP,
+  modelSupportsVision,
+  resolveThinkingCapForModel,
+  type ChatFeatureMode,
+  type ImageDetail,
+  type ThinkingCap,
+  type ToolResultData,
+  type UploadFile,
+} from "./types";
 import { ChatThread } from "./chat-types";
 import type { CouncilStatus } from "./model-council-progress";
 import { sendMessage, type ConnectionStatus } from "@/lib/chat-api";
 import ActionPassport, { type ActionProposal } from "./action-passport";
 
+const ALLOWED_DIRECT_UPLOAD_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+]);
+const MAX_SINGLE_UPLOAD_BYTES = 5 * 1024 * 1024;
+const MAX_TOTAL_UPLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_SERIALIZED_UPLOAD_CHARS = Math.floor(11.5 * 1024 * 1024);
 
 function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -19,40 +39,124 @@ function readFileAsDataUrl(file: Blob): Promise<string> {
   });
 }
 
+function estimateBase64Bytes(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(",");
+  const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1).replace(/\s/g, "") : dataUrl;
+  return Math.floor((b64.length * 3) / 4);
+}
+
+async function canvasToBlobAsync(
+  canvas: HTMLCanvasElement,
+  mimeType: string,
+  quality: number
+): Promise<Blob> {
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => (blob ? resolve(blob) : reject(new Error("Image compression failed"))),
+      mimeType,
+      quality
+    );
+  });
+}
+
 async function fileToDataUrl(
   file: File,
   detail: ImageDetail = "balanced"
-): Promise<{ url: string; name: string; type: string; data: string; detail: ImageDetail }> {
-  let payload: Blob = file;
-  let type = file.type || "application/octet-stream";
+): Promise<UploadFile> {
+  if (file.size <= 0) {
+    throw new Error(`"${file.name || "file"}" is empty.`);
+  }
 
-  if (file.type.startsWith("image/") && file.type !== "image/gif") {
-    const bitmap = await createImageBitmap(file);
+  let payload: Blob = file;
+  let type = (file.type || "").toLowerCase();
+
+  if (type === "image/svg+xml") {
+    throw new Error("SVG images are not supported for vision analysis. Please use PNG, JPEG, WebP, or GIF.");
+  }
+
+  if (type === "application/pdf" || type === "image/gif") {
+    if (file.size > MAX_SINGLE_UPLOAD_BYTES) {
+      throw new Error(`"${file.name}" exceeds the 5 MB upload limit.`);
+    }
+    const data = await readFileAsDataUrl(payload);
+    return { url: data, name: file.name, type, size: file.size, data, detail };
+  }
+
+  if (!type.startsWith("image/")) {
+    throw new Error(`Unsupported file type "${type || file.name}". Use PNG, JPEG, WebP, GIF, or PDF.`);
+  }
+
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error(`Unsupported or unreadable image "${file.name}". Please use PNG, JPEG, WebP, or GIF.`);
+  }
+
+  try {
+    const isNativeRaster = type === "image/png" || type === "image/jpeg" || type === "image/webp";
     const maxDimension = detail === "fast" ? 1280 : detail === "high" ? 4096 : 2048;
     const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
-    const shouldPreserveOriginal = detail === "high" && file.type === "image/png"
-      && scale === 1 && file.size <= 4.5 * 1024 * 1024;
-    if (!shouldPreserveOriginal && (scale < 1 || file.size > 2 * 1024 * 1024 || detail !== "high")) {
+    const shouldPreserveOriginal =
+      isNativeRaster && detail === "high" && scale === 1 && file.size <= 2.5 * 1024 * 1024;
+
+    if (!shouldPreserveOriginal) {
       const canvas = document.createElement("canvas");
       canvas.width = Math.max(1, Math.round(bitmap.width * scale));
       canvas.height = Math.max(1, Math.round(bitmap.height * scale));
       const context = canvas.getContext("2d");
       if (!context) throw new Error("Image preprocessing is unavailable");
       context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      payload = await new Promise<Blob>((resolve, reject) =>
-        canvas.toBlob(
-          (blob) => blob ? resolve(blob) : reject(new Error("Image compression failed")),
-          detail === "high" && file.type === "image/png" ? "image/png" : "image/webp",
-          detail === "fast" ? 0.78 : detail === "high" ? 0.96 : 0.86
-        )
-      );
-      type = detail === "high" && file.type === "image/png" ? "image/png" : "image/webp";
+
+      const preferredMime = detail === "high" && type === "image/png" ? "image/png" : "image/webp";
+      const quality = detail === "fast" ? 0.78 : detail === "high" ? 0.96 : 0.86;
+      payload = await canvasToBlobAsync(canvas, preferredMime, quality);
+      type = (payload.type || preferredMime).toLowerCase();
+
+      if (payload.size > MAX_SINGLE_UPLOAD_BYTES && type === "image/png") {
+        payload = await canvasToBlobAsync(canvas, "image/webp", 0.88);
+        type = (payload.type || "image/webp").toLowerCase();
+      }
+      if (payload.size > MAX_SINGLE_UPLOAD_BYTES) {
+        payload = await canvasToBlobAsync(canvas, "image/jpeg", 0.82);
+        type = (payload.type || "image/jpeg").toLowerCase();
+      }
     }
+  } finally {
     bitmap.close();
   }
 
+  if (payload.size > MAX_SINGLE_UPLOAD_BYTES) {
+    throw new Error(`"${file.name}" exceeds the 5 MB upload limit even after compression.`);
+  }
+
   const data = await readFileAsDataUrl(payload);
-  return { url: data, name: file.name, type, data, detail };
+  const dataHeaderMatch = /^data:([^;,]+);base64,/i.exec(data);
+  if (dataHeaderMatch?.[1]) {
+    type = dataHeaderMatch[1].toLowerCase();
+  }
+  if (!ALLOWED_DIRECT_UPLOAD_TYPES.has(type)) {
+    throw new Error(`Unsupported converted image format "${type}".`);
+  }
+
+  return { url: data, name: file.name, type, size: payload.size, data, detail };
+}
+
+async function prepareUploadFiles(files: File[], detail: ImageDetail): Promise<UploadFile[]> {
+  if (files.length > 3) {
+    throw new Error("Too many files attached (max 3).");
+  }
+  const converted = await Promise.all(files.map((file) => fileToDataUrl(file, detail)));
+  let totalDecodedBytes = 0;
+  let totalSerializedChars = 0;
+  for (const item of converted) {
+    totalDecodedBytes += item.data ? estimateBase64Bytes(item.data) : (item.size ?? 0);
+    totalSerializedChars += item.data?.length ?? 0;
+  }
+  if (totalDecodedBytes > MAX_TOTAL_UPLOAD_BYTES || totalSerializedChars > MAX_SERIALIZED_UPLOAD_CHARS) {
+    throw new Error("Combined attachments exceed the 8 MB upload limit. Please remove a file or use Fast/Balanced detail.");
+  }
+  return converted;
 }
 
 function mergeCouncilStatus(previous: CouncilStatus, status: NonNullable<CouncilStatus>): CouncilStatus {
@@ -98,6 +202,9 @@ export default function ActiveChatArea({
   onAvatarStateChange,
   pendingPrompt,
   clearPendingPrompt,
+  playingMessageId = null,
+  loadingMessageId = null,
+  onToggleSpeak,
 }: {
   activeChat: ChatThread;
   model: string;
@@ -108,6 +215,9 @@ export default function ActiveChatArea({
   onAvatarStateChange: (emotion: any, speaking: boolean) => void;
   pendingPrompt: { text: string; files?: File[] | null; imageDetail?: ImageDetail; featureMode?: ChatFeatureMode; thinkingCap?: ThinkingCap; messageId?: string } | null;
   clearPendingPrompt: () => void;
+  playingMessageId?: string | null;
+  loadingMessageId?: string | null;
+  onToggleSpeak?: (id: string, text: string) => void;
 }) {
   const [typing, setTyping] = useState(false);
   const [streamingText, setStreamingText] = useState("");
@@ -119,7 +229,22 @@ export default function ActiveChatArea({
   const [councilStatus, setCouncilStatus] = useState<CouncilStatus>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeChatIdRef = useRef(activeChat.id);
+  useEffect(() => {
+    activeChatIdRef.current = activeChat.id;
+  }, [activeChat.id]);
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  const resetStreamingUi = useCallback(() => {
+    setTyping(false);
+    setStreamingText("");
+    setStreamingThinking("");
+    setToolInProgress(null);
+    setToolResults([]);
+    setActionProposals([]);
+    setCouncilStatus(null);
+    setConnectionStatus("online");
+  }, []);
 
   useEffect(() => {
     if (connectionStatus !== "online") {
@@ -140,24 +265,21 @@ export default function ActiveChatArea({
     if (pendingPrompt) {
       const { text, files, imageDetail, featureMode, thinkingCap: promptThinkingCap, messageId } = pendingPrompt;
       clearPendingPrompt();
-      handleSendInternal(text, files, true, imageDetail, featureMode, messageId, promptThinkingCap);
+      void handleSendInternal(text, files, true, imageDetail, featureMode, messageId, promptThinkingCap);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingPrompt]);
 
-  // Handle cross-chat abort
+  // Handle cross-chat abort and full streaming state cleanup
   useEffect(() => {
     return () => {
       if (abortRef.current) {
         abortRef.current.abort();
-        setTyping(false);
-        setStreamingText("");
-        setToolInProgress(null);
-        setCouncilStatus(null);
-        setConnectionStatus("online");
+        abortRef.current = null;
       }
+      resetStreamingUi();
     };
-  }, [activeChat.id]);
+  }, [activeChat.id, resetStreamingUi]);
 
   const handleStopRef = useRef(handleStop);
   handleStopRef.current = handleStop;
@@ -171,6 +293,131 @@ export default function ActiveChatArea({
     window.addEventListener("kaori_cancel_network_wait", handleCancelWait);
     return () => window.removeEventListener("kaori_cancel_network_wait", handleCancelWait);
   }, [connectionStatus]);
+
+  function createStreamHandlers(currentChatId: string, controller: AbortController) {
+    let fullText = "";
+    let fullThinking = "";
+    const collectedToolResults: ToolResultData[] = [];
+
+    const isStale = () => controller.signal.aborted || activeChatIdRef.current !== currentChatId;
+
+    return {
+      onConnectionStatus: (status: ConnectionStatus) => {
+        if (isStale()) return;
+        setConnectionStatus(status);
+      },
+      onResetStream: () => {
+        if (isStale()) return;
+        fullText = "";
+        fullThinking = "";
+        collectedToolResults.length = 0;
+        setStreamingText("");
+        setStreamingThinking("");
+        setToolInProgress(null);
+        setToolResults([]);
+        setActionProposals([]);
+        setCouncilStatus(null);
+      },
+      onText: (chunk: string) => {
+        if (isStale()) return;
+        fullText += chunk;
+        setStreamingText(fullText);
+        setToolInProgress(null);
+      },
+      onThinking: (chunk: string) => {
+        if (isStale()) return;
+        fullThinking += chunk;
+        setStreamingThinking(fullThinking);
+      },
+      onToolStart: (tool: string) => {
+        if (isStale()) return;
+        setToolInProgress(tool);
+      },
+      onToolExecuting: (tool: string) => {
+        if (isStale()) return;
+        setToolInProgress(tool);
+      },
+      onActionProposal: (action: ActionProposal) => {
+        if (isStale()) return;
+        setActionProposals((previous) =>
+          previous.some((proposal) => proposal.id === action.id && proposal.chatId === currentChatId)
+            ? previous
+            : [...previous, { ...action, chatId: currentChatId }]
+        );
+      },
+      onToolResult: (tool: string, result: string, input?: unknown) => {
+        if (isStale()) return;
+        collectedToolResults.push({ toolName: tool, result, input });
+        setToolResults((prev) => [...prev, { tool, result, input }]);
+        setToolInProgress(null);
+      },
+      onCouncilStatus: (status: NonNullable<CouncilStatus>) => {
+        if (isStale()) return;
+        setCouncilStatus((previous) => mergeCouncilStatus(previous, status));
+      },
+      onDone: () => {
+        if (isStale()) return;
+        const assistantMsg: ChatMessage = {
+          id: `assistant-${Date.now()}`,
+          role: "assistant",
+          content: fullText,
+          thinking: fullThinking || undefined,
+          toolResults: collectedToolResults.length > 0 ? [...collectedToolResults] : undefined,
+          timestamp: new Date().toISOString(),
+        };
+        updateChat(currentChatId, (c) => ({
+          ...c,
+          messages: [...c.messages, assistantMsg],
+          updatedAt: new Date().toISOString(),
+        }));
+        setTyping(false);
+        setStreamingText("");
+        setStreamingThinking("");
+        setToolInProgress(null);
+        setToolResults([]);
+        setConnectionStatus("online");
+        setCouncilStatus((previous) => finalizeCouncilStatus(previous, "complete"));
+        if (abortRef.current === controller) abortRef.current = null;
+      },
+      onError: (error: string) => {
+        if (isStale()) return;
+        console.error("Chat error:", error);
+        const retryable = error !== "UNAUTHORIZED" && !/invalid|required|unsupported|too large/i.test(error);
+        const hasPartial = Boolean(fullText.trim() || fullThinking.trim() || collectedToolResults.length > 0);
+        const errMsg: ChatMessage = {
+          id: `error-${Date.now()}`,
+          role: "assistant",
+          content: `${error}`,
+          timestamp: new Date().toISOString(),
+          error: true,
+          retryable,
+        };
+        updateChat(currentChatId, (c) => {
+          const nextMessages = [...c.messages];
+          if (hasPartial) {
+            nextMessages.push({
+              id: `partial-${Date.now()}`,
+              role: "assistant",
+              content: fullText,
+              thinking: fullThinking || undefined,
+              toolResults: collectedToolResults.length > 0 ? [...collectedToolResults] : undefined,
+              timestamp: new Date().toISOString(),
+            });
+          }
+          nextMessages.push(errMsg);
+          return { ...c, messages: nextMessages };
+        });
+        setTyping(false);
+        setStreamingText("");
+        setStreamingThinking("");
+        setToolInProgress(null);
+        setToolResults([]);
+        setCouncilStatus((previous) => finalizeCouncilStatus(previous, "error"));
+        setConnectionStatus("online");
+        if (abortRef.current === controller) abortRef.current = null;
+      },
+    };
+  }
 
   async function handleSendInternal(
     text: string,
@@ -188,11 +435,22 @@ export default function ActiveChatArea({
     }
 
     const objectUrls: string[] = [];
+    const currentChatId = activeChat.id;
     const userMessageId = providedMessageId || crypto.randomUUID();
-    const resolvedThinkingCap = providedThinkingCap ?? thinkingCap;
+    const hasIncomingImages = Boolean(files?.some((f) => f.type.startsWith("image/")));
+
+    let effectiveModel = model;
+    if (hasIncomingImages && !modelSupportsVision(effectiveModel)) {
+      effectiveModel = "gemini-4-hydrogen";
+      setModel("gemini-4-hydrogen");
+    }
+    const resolvedThinkingCap = resolveThinkingCapForModel(
+      effectiveModel,
+      providedThinkingCap ?? thinkingCap
+    );
 
     if (!skipLocalAdd) {
-      const mappedFiles = files ? files.map(f => {
+      const mappedFiles = files ? files.map((f) => {
         const url = URL.createObjectURL(f);
         objectUrls.push(url);
         return {
@@ -212,7 +470,7 @@ export default function ActiveChatArea({
         thinkingCap: resolvedThinkingCap,
         timestamp: new Date().toISOString(),
       };
-      updateChat(activeChat.id, (c) => ({
+      updateChat(currentChatId, (c) => ({
         ...c,
         messages: [...c.messages, userMsg],
         updatedAt: new Date().toISOString(),
@@ -231,130 +489,77 @@ export default function ActiveChatArea({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    let fileData: UploadFile[] | undefined;
-    if (files?.length) {
-      fileData = await Promise.all(files.map((file) => fileToDataUrl(file, imageDetail)));
-      updateChat(activeChat.id, (chat) => ({
-        ...chat,
-        messages: chat.messages.map((message) => {
-          if (message.id !== userMessageId) return message;
-          message.files?.forEach((existingFile) => {
-            if (existingFile.url?.startsWith("blob:")) {
-              URL.revokeObjectURL(existingFile.url);
-            }
-          });
-          return { ...message, files: fileData };
-        }),
-      }));
-      // Revoke blob URLs now that we have base64 data URLs — prevents memory leak
-      for (const url of objectUrls) URL.revokeObjectURL(url);
-    }
-
-    let fullText = "";
-    let fullThinking = "";
-    const collectedToolResults: ToolResultData[] = [];
-    const studyMode = typeof window !== "undefined" && localStorage.getItem("kaori_study_mode") === "true";
-
-    const currentChatId = activeChat.id;
-
     try {
+      if (featureMode === "council" && hasIncomingImages) {
+        throw new Error("Model Council currently supports text and PDFs, not image uploads.");
+      }
+
+      let fileData: UploadFile[] | undefined;
+      if (files?.length) {
+        fileData = await prepareUploadFiles(files, imageDetail);
+        updateChat(currentChatId, (chat) => ({
+          ...chat,
+          messages: chat.messages.map((message) => {
+            if (message.id !== userMessageId) return message;
+            message.files?.forEach((existingFile) => {
+              if (existingFile.url?.startsWith("blob:")) {
+                URL.revokeObjectURL(existingFile.url);
+              }
+            });
+            return { ...message, files: fileData };
+          }),
+        }));
+        for (const url of objectUrls) URL.revokeObjectURL(url);
+        objectUrls.length = 0;
+      }
+
+      const studyMode = typeof window !== "undefined" && localStorage.getItem("kaori_study_mode") === "true";
+      const handlers = createStreamHandlers(currentChatId, controller);
+
       await sendMessage({
         chatId: currentChatId,
         message: text,
         messageId: userMessageId,
-        model,
+        model: effectiveModel,
         files: fileData,
         studyMode,
         featureMode,
         thinkingCap: resolvedThinkingCap,
         signal: controller.signal,
-        onConnectionStatus: (status) => setConnectionStatus(status),
-        onResetStream: () => {
-          fullText = "";
-          fullThinking = "";
-          collectedToolResults.length = 0;
-          setStreamingText("");
-          setStreamingThinking("");
-          setToolInProgress(null);
-          setToolResults([]);
-        },
-        onText: (chunk) => {
-          fullText += chunk;
-          setStreamingText(fullText);
-          setToolInProgress(null);
-        },
-        onThinking: (chunk) => {
-          fullThinking += chunk;
-          setStreamingThinking(fullThinking);
-        },
-        onToolStart: (tool) => setToolInProgress(tool),
-        onToolExecuting: (tool) => {
-          setToolInProgress(tool);
-        },
-        onActionProposal: (action) => {
-          setActionProposals((previous) =>
-            previous.some((proposal) => proposal.id === action.id && proposal.chatId === currentChatId)
-              ? previous
-              : [...previous, { ...action, chatId: currentChatId }]
-          );
-        },
-        onToolResult: (tool, result, input) => {
-          collectedToolResults.push({ toolName: tool, result, input });
-          setToolResults((prev) => [...prev, { tool, result, input }]);
-          setToolInProgress(null);
-        },
-        onCouncilStatus: (status) => setCouncilStatus((previous) => mergeCouncilStatus(previous, status)),
-        onDone: () => {
-          const assistantMsg: ChatMessage = {
-            id: `assistant-${Date.now()}`,
-            role: "assistant",
-            content: fullText,
-            thinking: fullThinking || undefined,
-            toolResults: collectedToolResults.length > 0 ? [...collectedToolResults] : undefined,
-            timestamp: new Date().toISOString(),
-          };
-          updateChat(currentChatId, (c) => ({
-            ...c,
-            messages: [...c.messages, assistantMsg],
-            updatedAt: new Date().toISOString(),
-          }));
-          setTyping(false);
-          setStreamingText("");
-          setStreamingThinking("");
-          setToolInProgress(null);
-          setToolResults([]);
-          setConnectionStatus("online");
-          setCouncilStatus((previous) => finalizeCouncilStatus(previous, "complete"));
-          abortRef.current = null;
-        },
-        onError: (error) => {
-          console.error("Chat error:", error);
-          const retryable = error !== "UNAUTHORIZED" && !/invalid|required|unsupported|too large/i.test(error);
-          const errMsg: ChatMessage = {
-            id: `error-${Date.now()}`,
-            role: "assistant",
-            content: `${error}`,
-            timestamp: new Date().toISOString(),
-            error: true,
-            retryable,
-          };
-          updateChat(currentChatId, (c) => ({
-            ...c,
-            messages: [...c.messages, errMsg],
-          }));
-          setTyping(false);
-          setStreamingText("");
-          setStreamingThinking("");
-          setToolInProgress(null);
-          setCouncilStatus((previous) => finalizeCouncilStatus(previous, "error"));
-          setConnectionStatus("online");
-          abortRef.current = null;
-        },
+        ...handlers,
       });
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+      if ((err as Error).name !== "AbortError") {
         console.error("Send message failed", err);
+        const errMessage = err instanceof Error ? err.message : "Failed to send message.";
+        updateChat(currentChatId, (chat) => ({
+          ...chat,
+          messages: [
+            ...chat.messages.map((message) => {
+              if (message.id !== userMessageId || !message.files) return message;
+              message.files.forEach((existingFile) => {
+                if (existingFile.url?.startsWith("blob:")) {
+                  URL.revokeObjectURL(existingFile.url);
+                }
+              });
+              return { ...message, files: undefined };
+            }),
+            {
+              id: `error-${Date.now()}`,
+              role: "assistant",
+              content: errMessage,
+              timestamp: new Date().toISOString(),
+              error: true,
+              retryable: false,
+            },
+          ],
+        }));
       }
+      if (activeChatIdRef.current === currentChatId) {
+        resetStreamingUi();
+      }
+      if (abortRef.current === controller) abortRef.current = null;
     }
   }
 
@@ -365,28 +570,51 @@ export default function ActiveChatArea({
     featureMode?: ChatFeatureMode,
     providedThinkingCap?: ThinkingCap
   ) {
-    if (!text && !retryFiles?.length) return;
-
-    const msgIndex = activeChat.messages.findIndex(m => m.id === messageId);
+    const msgIndex = activeChat.messages.findIndex((m) => m.id === messageId);
     if (msgIndex === -1) return;
 
     const existingMsg = activeChat.messages[msgIndex];
-    const resolvedFeatureMode: ChatFeatureMode = featureMode ?? existingMsg.featureMode ?? "auto";
-    const resolvedThinkingCap: ThinkingCap = providedThinkingCap ?? existingMsg.thinkingCap ?? thinkingCap;
+    const rawFiles = retryFiles !== undefined ? retryFiles : existingMsg.files;
+    const resolvedFiles = rawFiles
+      ?.map((f) => ({
+        ...f,
+        data: f.data || (f.url?.startsWith("data:") ? f.url : undefined),
+      }))
+      .filter((f) => Boolean(f.data));
+
+    if (!text && !resolvedFiles?.length) return;
+
+    const hasImages = Boolean(resolvedFiles?.some((f) => f.type.startsWith("image/")));
+    let resolvedFeatureMode: ChatFeatureMode = featureMode ?? existingMsg.featureMode ?? "auto";
+    if (resolvedFeatureMode === "council" && hasImages) {
+      resolvedFeatureMode = "auto";
+    }
+
+    let effectiveModel = model;
+    if (hasImages && !modelSupportsVision(effectiveModel)) {
+      effectiveModel = "gemini-4-hydrogen";
+      setModel("gemini-4-hydrogen");
+    }
+
+    const resolvedThinkingCap = resolveThinkingCapForModel(
+      effectiveModel,
+      providedThinkingCap ?? existingMsg.thinkingCap ?? thinkingCap
+    );
 
     const newMessages = activeChat.messages.slice(0, msgIndex);
     const editedMsg: ChatMessage = {
       id: messageId,
       role: "user",
       content: text,
-      files: retryFiles,
+      files: resolvedFiles && resolvedFiles.length > 0 ? resolvedFiles : undefined,
       featureMode: resolvedFeatureMode,
       thinkingCap: resolvedThinkingCap,
       timestamp: new Date().toISOString(),
     };
     newMessages.push(editedMsg);
 
-    updateChat(activeChat.id, (c) => ({
+    const currentChatId = activeChat.id;
+    updateChat(currentChatId, (c) => ({
       ...c,
       messages: newMessages,
       updatedAt: new Date().toISOString(),
@@ -404,108 +632,30 @@ export default function ActiveChatArea({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    let fullText = "";
-    let fullThinking = "";
-    const collectedToolResults: ToolResultData[] = [];
-    const studyMode = typeof window !== "undefined" && localStorage.getItem("kaori_study_mode") === "true";
-    const currentChatId = activeChat.id;
-
     try {
+      const studyMode = typeof window !== "undefined" && localStorage.getItem("kaori_study_mode") === "true";
+      const handlers = createStreamHandlers(currentChatId, controller);
+
       await sendMessage({
         chatId: currentChatId,
         message: text,
-        model,
-        files: retryFiles,
+        model: effectiveModel,
+        files: resolvedFiles && resolvedFiles.length > 0 ? resolvedFiles : undefined,
         editMessageId: messageId,
         studyMode,
         featureMode: resolvedFeatureMode,
         thinkingCap: resolvedThinkingCap,
         signal: controller.signal,
-        onConnectionStatus: (status) => setConnectionStatus(status),
-        onResetStream: () => {
-          fullText = "";
-          fullThinking = "";
-          collectedToolResults.length = 0;
-          setStreamingText("");
-          setStreamingThinking("");
-          setToolInProgress(null);
-          setToolResults([]);
-        },
-        onText: (chunk) => {
-          fullText += chunk;
-          setStreamingText(fullText);
-        },
-        onThinking: (chunk) => {
-          fullThinking += chunk;
-          setStreamingThinking(fullThinking);
-        },
-        onToolStart: (tool) => setToolInProgress(tool),
-        onToolExecuting: (tool) => {
-          setToolInProgress(tool);
-        },
-        onActionProposal: (action) => {
-          setActionProposals((previous) =>
-            previous.some((proposal) => proposal.id === action.id && proposal.chatId === currentChatId)
-              ? previous
-              : [...previous, { ...action, chatId: currentChatId }]
-          );
-        },
-        onToolResult: (tool, result, input) => {
-          collectedToolResults.push({ toolName: tool, result, input });
-          setToolResults((prev) => [...prev, { tool, result, input }]);
-          setToolInProgress(null);
-        },
-        onCouncilStatus: (status) => setCouncilStatus((previous) => mergeCouncilStatus(previous, status)),
-        onDone: () => {
-          const assistantMsg: ChatMessage = {
-            id: `asst-${Date.now()}`,
-            role: "assistant",
-            content: fullText,
-            thinking: fullThinking || undefined,
-            toolResults: collectedToolResults.length > 0 ? [...collectedToolResults] : undefined,
-            timestamp: new Date().toISOString(),
-          };
-          updateChat(currentChatId, (c) => ({
-            ...c,
-            messages: [...c.messages, assistantMsg],
-          }));
-          setTyping(false);
-          setStreamingText("");
-          setStreamingThinking("");
-          setToolInProgress(null);
-          setToolResults([]);
-          setCouncilStatus((previous) => finalizeCouncilStatus(previous, "complete"));
-          setConnectionStatus("online");
-          abortRef.current = null;
-        },
-        onError: (error) => {
-          console.error("Edit chat error:", error);
-          const retryable = error !== "UNAUTHORIZED" && !/invalid|required|unsupported|too large/i.test(error);
-          const errMsg: ChatMessage = {
-            id: `error-${Date.now()}`,
-            role: "assistant",
-            content: `${error}`,
-            timestamp: new Date().toISOString(),
-            error: true,
-            retryable,
-          };
-          updateChat(currentChatId, (c) => ({
-            ...c,
-            messages: [...c.messages, errMsg],
-          }));
-          setTyping(false);
-          setStreamingText("");
-          setStreamingThinking("");
-          setToolInProgress(null);
-          setCouncilStatus((previous) => finalizeCouncilStatus(previous, "error"));
-          setConnectionStatus("online");
-          abortRef.current = null;
-        },
+        ...handlers,
       });
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if ((err as Error).name !== "AbortError") {
         console.error("Edit message failed", err);
       }
+      if (activeChatIdRef.current === currentChatId) {
+        resetStreamingUi();
+      }
+      if (abortRef.current === controller) abortRef.current = null;
     }
   }
 
@@ -516,11 +666,21 @@ export default function ActiveChatArea({
       setTyping(false);
       setConnectionStatus("online");
 
+      const preservedToolResults: ToolResultData[] | undefined =
+        toolResults.length > 0
+          ? toolResults.map((tr) => ({
+              toolName: tr.tool,
+              result: tr.result,
+              input: tr.input,
+            }))
+          : undefined;
+
       const msg: ChatMessage = {
         id: `stopped-${Date.now()}`,
         role: "assistant",
         content: streamingText || "",
         thinking: streamingThinking || undefined,
+        toolResults: preservedToolResults,
         timestamp: new Date().toISOString(),
         stopped: true,
       };
@@ -532,8 +692,30 @@ export default function ActiveChatArea({
       setStreamingText("");
       setStreamingThinking("");
       setToolInProgress(null);
+      setToolResults([]);
+      setActionProposals([]);
+      setCouncilStatus((previous) => finalizeCouncilStatus(previous, "error"));
     }
   }
+
+  const handleEditSendRef = useRef(handleEditSend);
+  useEffect(() => {
+    handleEditSendRef.current = handleEditSend;
+  });
+
+  const stableOnEditSubmit = useCallback((messageId: string, newText: string) => {
+    void handleEditSendRef.current(messageId, newText);
+  }, []);
+
+  const stableOnRetryMessage = useCallback((message: ChatMessage) => {
+    void handleEditSendRef.current(
+      message.id,
+      message.content,
+      message.files,
+      message.featureMode,
+      message.thinkingCap
+    );
+  }, []);
 
   return (
     <>
@@ -543,14 +725,17 @@ export default function ActiveChatArea({
         toolInProgress={toolInProgress}
         toolResults={toolResults}
         connectionStatus={connectionStatus}
-        onEditSubmit={handleEditSend}
-        onRetryMessage={(message) => void handleEditSend(message.id, message.content, message.files, message.featureMode, message.thinkingCap)}
+        onEditSubmit={stableOnEditSubmit}
+        onRetryMessage={stableOnRetryMessage}
         streamingText={streamingText}
         streamingThinking={streamingThinking}
         councilStatus={councilStatus}
         onDismissCouncil={() => setCouncilStatus(null)}
         onStop={handleStop}
         bottomRef={bottomRef}
+        playingMessageId={playingMessageId}
+        loadingMessageId={loadingMessageId}
+        onToggleSpeak={onToggleSpeak}
       />
       {actionProposals
         .filter((proposal) => proposal.chatId === activeChat.id)

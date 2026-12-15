@@ -153,6 +153,10 @@ test("EP: unknown model falls back to gemini-3.5-flash", () => {
 test("EP: all allowed models are accepted", () => {
   const allowedModels = [
     "openai/gpt-oss-120b",
+    "gemini-4-hydrogen",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3.7-flash",
     "gemini-3.8-flash",
     "gemini-3.5-flash",
     "nvidia/nemotron-3-ultra-550b-a55b",
@@ -285,4 +289,21 @@ test("Error Guessing: data URL with mismatched MIME type is rejected", () => {
     }]),
     /invalid file encoding/i
   );
+});
+
+test("validateUploadFiles returns stripped clean base64 without data URL prefix or whitespace", () => {
+  const files = validateUploadFiles([
+    {
+      name: "photo.png",
+      type: "image/png",
+      data: "data:image/png;base64, AA BB\nCC== ",
+    },
+    {
+      name: "raw.webp",
+      type: "image/webp",
+      data: " Qk 0= \t ",
+    },
+  ]);
+  assert.equal(files[0].data, "AABBCC==");
+  assert.equal(files[1].data, "Qk0=");
 });

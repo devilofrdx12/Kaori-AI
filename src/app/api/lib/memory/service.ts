@@ -20,12 +20,13 @@ const DEFAULT_SETTINGS: MemorySettings = {
 };
 
 const PROHIBITED_MEMORY_PATTERNS = [
-  /\b(?:sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{20,})\b/i,
+  /\b(?:sk-[a-z0-9_-]{12,}|nvapi-[a-z0-9_-]{16,}|gsk_[a-z0-9_-]{16,}|ghp_[a-z0-9]{20,}|github_pat_[a-z0-9_]{16,})\b/i,
+  /\bAIza[0-9A-Za-z_-]{16,}\b/,
   /\b(?:BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY)\b/i,
   /\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|passcode|recovery code)\s*[:=]\s*["']?[^\s"']{8,}/i,
 ];
 
-function assertMemoryIsSafe(content: string) {
+export function assertMemoryIsSafe(content: string) {
   if (PROHIBITED_MEMORY_PATTERNS.some((pattern) => pattern.test(content))) {
     throw new Error("Secrets and credentials cannot be saved as memory");
   }
@@ -39,9 +40,25 @@ function tokenize(value: string) {
   return new Set(value.toLowerCase().match(/[a-z0-9]{3,}/g) || []);
 }
 
-async function createEmbedding(text: string): Promise<{ values: number[]; model: string } | null> {
+async function createEmbedding(text: string, deadlineSignal?: AbortSignal): Promise<{ values: number[]; model: string } | null> {
+  if (deadlineSignal?.aborted) return null;
   const geminiKey = process.env.GOOGLE_GENERATIVE_AI_KEY?.trim();
+  const buildSignal = () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    const onDeadline = () => controller.abort();
+    deadlineSignal?.addEventListener("abort", onDeadline, { once: true });
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        clearTimeout(timer);
+        deadlineSignal?.removeEventListener("abort", onDeadline);
+      },
+    };
+  };
+
   if (geminiKey) {
+    const { signal, cleanup } = buildSignal();
     try {
       const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent?key=${geminiKey}`, {
         method: "POST",
@@ -50,7 +67,7 @@ async function createEmbedding(text: string): Promise<{ values: number[]; model:
           model: "models/text-embedding-004",
           content: { parts: [{ text: text.slice(0, 8000) }] }
         }),
-        signal: AbortSignal.timeout(10_000),
+        signal,
       });
       if (response.ok) {
         const data = await response.json();
@@ -59,17 +76,21 @@ async function createEmbedding(text: string): Promise<{ values: number[]; model:
           return { values: embedding, model: "text-embedding-004" };
         }
       }
-    } catch {}
+    } catch {} finally {
+      cleanup();
+    }
   }
 
+  if (deadlineSignal?.aborted) return null;
   const openAiKey = process.env.OPENAI_API_KEY?.trim();
   if (!openAiKey) return null;
+  const { signal, cleanup } = buildSignal();
   try {
     const response = await fetch("https://api.openai.com/v1/embeddings", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${openAiKey}` },
       body: JSON.stringify({ model: "text-embedding-3-small", input: text.slice(0, 8000) }),
-      signal: AbortSignal.timeout(10_000),
+      signal,
     });
     if (!response.ok) return null;
     const data = await response.json();
@@ -77,7 +98,9 @@ async function createEmbedding(text: string): Promise<{ values: number[]; model:
     if (Array.isArray(embedding) && embedding.length > 0 && embedding.every((value: unknown) => typeof value === "number" && Number.isFinite(value))) {
       return { values: embedding, model: "text-embedding-3-small" };
     }
-  } catch {}
+  } catch {} finally {
+    cleanup();
+  }
   
   return null;
 }
@@ -171,14 +194,17 @@ export async function createStructuredMemory(input: {
   if (!content) throw new Error("Memory content is required");
   assertMemoryIsSafe(content);
   const db = await getDb();
-  // Encrypted rows cannot be compared in SQL; check decrypted managed memories directly.
-  const recent = await listManagedMemories(input.userId);
-  const duplicate = recent.find(
-    (memory) =>
-      (memory.status === "pending" || memory.status === "approved") &&
-      normalize(memory.content).toLowerCase() === content.toLowerCase()
-  );
-  if (duplicate) return duplicate;
+  // Encrypted rows cannot be compared in SQL; check decrypted active memories directly.
+  const activeRows = mapRows<DBUserMemory>(await db.execute({
+    sql: "SELECT * FROM user_memories WHERE user_id = ? AND status IN ('pending', 'approved')",
+    args: [input.userId],
+  }));
+  for (const row of activeRows) {
+    const decrypted = decryptMemory(row);
+    if (normalize(decrypted.content).toLowerCase() === content.toLowerCase()) {
+      return decrypted;
+    }
+  }
 
   const id = randomUUID();
   await db.execute({
@@ -199,7 +225,128 @@ export async function createStructuredMemory(input: {
     });
   }
   await recordMemoryEvent(input.userId, id, "created", { sourceType: input.sourceType || "manual" });
-  return (await listManagedMemories(input.userId)).find((memory) => memory.id === id)!;
+  const createdRows = mapRows<DBUserMemory>(await db.execute({
+    sql: "SELECT * FROM user_memories WHERE id = ? AND user_id = ?",
+    args: [id, input.userId],
+  }));
+  return decryptMemory(createdRows[0]);
+}
+
+export type ImportMemoryRecord = {
+  content: string;
+  tags?: string[];
+  category?: string;
+};
+
+export async function importStructuredMemories(
+  userId: string,
+  records: ImportMemoryRecord[],
+  deps: { getDb?: typeof getDb } = {}
+): Promise<{ imported: number; skipped: number }> {
+  const prepared = records.map((record) => {
+    const content = normalize(record.content).slice(0, 2000);
+    if (!content) throw new Error("Memory content is required");
+    assertMemoryIsSafe(content);
+    return {
+      content,
+      normalizedKey: content.toLowerCase(),
+      tags: record.tags || [],
+      category: (record.category || "fact").slice(0, 40) || "fact",
+    };
+  });
+
+  if (prepared.length === 0) {
+    return { imported: 0, skipped: 0 };
+  }
+
+  const db = await (deps.getDb ?? getDb)();
+  // Load and decrypt active memories once for O(existing + batch) deduplication.
+  const existingRows = mapRows<{ content: string }>(await db.execute({
+    sql: "SELECT content FROM user_memories WHERE user_id = ? AND status IN ('pending', 'approved')",
+    args: [userId],
+  }));
+  const seen = new Set<string>(
+    existingRows.map((row) => normalize(decryptContent(row.content)).toLowerCase())
+  );
+
+  const toInsert: Array<{
+    id: string;
+    content: string;
+    encryptedContent: string;
+    tagsJson: string;
+    category: string;
+  }> = [];
+
+  for (const item of prepared) {
+    if (seen.has(item.normalizedKey)) continue;
+    seen.add(item.normalizedKey);
+    toInsert.push({
+      id: randomUUID(),
+      content: item.content,
+      encryptedContent: encryptContent(item.content),
+      tagsJson: JSON.stringify(item.tags),
+      category: item.category,
+    });
+  }
+
+  if (toInsert.length === 0) {
+    return { imported: 0, skipped: prepared.length };
+  }
+
+  const statements = toInsert.flatMap((item) => [
+    {
+      sql: `INSERT INTO user_memories
+        (id, user_id, content, tags, category, scope, status, project_id, source_type,
+         source_conv_id, confidence, importance)
+        VALUES (?, ?, ?, ?, ?, 'global', 'pending', NULL, 'import', NULL, 1, 0.5)`,
+      args: [item.id, userId, item.encryptedContent, item.tagsJson, item.category],
+    },
+    {
+      sql: "INSERT INTO memory_events (id, user_id, memory_id, action, metadata) VALUES (?, ?, ?, 'created', ?)",
+      args: [randomUUID(), userId, item.id, JSON.stringify({ sourceType: "import" })],
+    },
+  ]);
+
+  await db.batch(statements, "write");
+
+  // Enrich embeddings concurrently within a bounded budget when keys are configured.
+  const hasEmbeddingKey = Boolean(
+    process.env.GOOGLE_GENERATIVE_AI_KEY?.trim() || process.env.OPENAI_API_KEY?.trim()
+  );
+  if (hasEmbeddingKey) {
+    const budgetController = new AbortController();
+    const budgetTimer = setTimeout(() => budgetController.abort(), 8_000);
+    const embeddingUpdates: Array<{ sql: string; args: [string, string, string, string] }> = [];
+    const CONCURRENCY = 8;
+    let nextIdx = 0;
+
+    try {
+      const workers = Array.from({ length: Math.min(CONCURRENCY, toInsert.length) }, async () => {
+        while (!budgetController.signal.aborted) {
+          const idx = nextIdx;
+          nextIdx += 1;
+          if (idx >= toInsert.length) break;
+          const item = toInsert[idx];
+          const embedding = await createEmbedding(item.content, budgetController.signal);
+          if (embedding) {
+            embeddingUpdates.push({
+              sql: "UPDATE user_memories SET embedding = ?, embedding_model = ? WHERE id = ? AND user_id = ?",
+              args: [JSON.stringify(embedding.values), embedding.model, item.id, userId],
+            });
+          }
+        }
+      });
+      await Promise.allSettled(workers);
+    } finally {
+      clearTimeout(budgetTimer);
+    }
+
+    if (embeddingUpdates.length > 0) {
+      await db.batch(embeddingUpdates, "write").catch(() => {});
+    }
+  }
+
+  return { imported: toInsert.length, skipped: prepared.length - toInsert.length };
 }
 
 export async function setMemoryStatus(userId: string, memoryId: string, status: MemoryStatus) {

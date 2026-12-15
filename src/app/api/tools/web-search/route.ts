@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser, requireAjax } from "../../lib/auth-utils";
 import { validateSearchQuery } from "../../lib/validation";
-import { readResponseTextWithLimit } from "../../lib/url-safety";
+import {
+  buildSearchQueryList,
+  readResponseTextWithLimit,
+  stripHtmlTagsLinear,
+  unwrapDuckDuckGoUrl,
+} from "../../lib/url-safety";
 import { checkToolRateLimit } from "../../lib/rate-limit";
 import { readJsonBodyWithLimit, RequestBodyError } from "../../lib/request-body";
 
@@ -91,7 +96,7 @@ function normalizeSearchImages(value: unknown): SearchImage[] {
 }
 
 function decodeHtml(value: string): string {
-  let decoded = value
+  const decoded = value
     .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
     .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCharCode(parseInt(code, 16)))
     .replace(/&lt;/g, "<")
@@ -100,26 +105,7 @@ function decodeHtml(value: string): string {
     .replace(/&#39;/g, "'")
     .replace(/&amp;/g, "&");
 
-  let previous;
-  do {
-    previous = decoded;
-    decoded = decoded.replace(/<[^>]*>/g, "");
-  } while (decoded !== previous);
-
-  return decoded.trim();
-}
-
-function unwrapDuckDuckGoUrl(rawUrl: string): string {
-  const decoded = decodeURIComponent(rawUrl.replace(/^\/\//, "https://"));
-
-  try {
-    const parsed = new URL(decoded);
-    const wrappedUrl = parsed.searchParams.get("uddg");
-    if (wrappedUrl) return decodeURIComponent(wrappedUrl);
-    return parsed.toString();
-  } catch {
-    return decoded;
-  }
+  return stripHtmlTagsLinear(decoded).replace(/[<>]/g, "").trim();
 }
 
 function extractSearchResults(html: string) {
@@ -181,12 +167,8 @@ export async function POST(req: NextRequest) {
 
   try {
     const { query, queries, topic: requestedTopic, time_range: requestedTimeRange } = await readJsonBodyWithLimit(req, 32 * 1024);
-    const validatedQuery = validateSearchQuery(query);
-    const queryList = [
-      validatedQuery,
-      ...(Array.isArray(queries) ? queries.slice(0, 3).map(validateSearchQuery) : []),
-    ].filter((value, index, all) => all.findIndex((candidate) => candidate.toLowerCase() === value.toLowerCase()) === index)
-      .slice(0, 3);
+    const queryList = buildSearchQueryList(query, queries, validateSearchQuery);
+    const validatedQuery = queryList[0];
     const topic = inferSearchTopic(validatedQuery, requestedTopic);
     const timeRange = inferTimeRange(validatedQuery, requestedTimeRange);
 

@@ -18,27 +18,39 @@ export default function ModelSelector({
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
-  const current = MODEL_OPTIONS.find((m) => m.id === model) || MODEL_OPTIONS[0];
+  const current =
+    MODEL_OPTIONS.find((m) => m.id === model) ||
+    MODEL_OPTIONS.find((m) => m.id === "gemini-3.5-flash") ||
+    MODEL_OPTIONS[0];
 
   useEffect(() => {
     const handle = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
     document.addEventListener("mousedown", handle);
-    return () => document.removeEventListener("mousedown", handle);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handle);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
 
   const getIcon = (m: ModelOption) => {
-    if (m.label.includes("Opus")) return <Brain size={16} className="text-purple-400" />;
-    if (m.label.includes("Haiku")) return <Zap size={16} className="text-yellow-400" />;
+    if (m.supportsThinking) return <Brain size={16} className="text-purple-400" />;
+    if (m.id.includes("lite") || m.id.includes("gpt-oss")) return <Zap size={16} className="text-yellow-400" />;
     return <Sparkles size={16} className="text-[hsl(var(--primary))]" />;
   };
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className={`relative ${open ? "z-50" : "z-10"}`}>
       <button
         type="button"
         onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        aria-haspopup="menu"
         className={
           minimal
             ? `flex w-full min-w-0 items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-lg text-xs font-medium border transition-all duration-200 max-w-full sm:max-w-[170px] active:scale-95 ${

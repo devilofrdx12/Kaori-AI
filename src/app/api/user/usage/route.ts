@@ -10,6 +10,13 @@ type UserRow = {
   is_pro: number;
 };
 
+type UsageBreakdownRow = {
+  kind: "chat" | "tts";
+  events: number;
+  estimated_cost_usd: number;
+  provider_calls: number;
+};
+
 /**
  * GET /api/user/usage — fetch real usage stats for the current user
  */
@@ -63,6 +70,13 @@ export async function GET(req: NextRequest) {
     });
     const toolsUsed = Number(mapRows<{ count: number }>(toolResult)[0]?.count || 0);
 
+    const usageBreakdown = mapRows<UsageBreakdownRow>(await db.execute({
+      sql: `SELECT kind, COUNT(*) AS events, COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
+              COALESCE(SUM(provider_calls), 0) AS provider_calls
+            FROM usage_events WHERE user_id = ? AND created_at >= ? GROUP BY kind`,
+      args: [sessionUser.id, todayStart],
+    }));
+
     const isPro = user.is_pro === 1;
     const dailyLimit = isPro ? DAILY_PRO_LIMIT : DAILY_LIMIT;
 
@@ -77,6 +91,12 @@ export async function GET(req: NextRequest) {
       dailySpendUsd: dailySpend,
       dailyLimitUsd: dailyLimit,
       toolsUsed,
+      usageBreakdown: usageBreakdown.map((row) => ({
+        kind: row.kind,
+        events: Number(row.events),
+        estimatedCostUsd: Number(row.estimated_cost_usd),
+        providerCalls: Number(row.provider_calls),
+      })),
       isPro,
       messageLimit: isPro ? null : 100,
     });

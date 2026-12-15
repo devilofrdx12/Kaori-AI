@@ -20,3 +20,10 @@ test("deep research uses its specialist model while reasoning summaries preserve
   );
   assert.equal(resolveModelForFeatureMode(GROQ_MODEL, "thinking"), GROQ_MODEL);
 });
+
+test("deep research preserves gemini-4-hydrogen and gemini-3.8-flash without downgrading", () => {
+  for (const mode of ["auto", "web", "deep", "thinking", "council"] as const) {
+    assert.equal(resolveModelForFeatureMode("gemini-4-hydrogen", mode), "gemini-4-hydrogen");
+  }
+  assert.equal(resolveModelForFeatureMode("gemini-3.8-flash", "deep"), "gemini-3.8-flash");
+});

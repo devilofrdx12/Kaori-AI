@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ThinkingBlock } from "./message-row";
-import { ToolResultData } from "./types";
+import { MessageRow, ThinkingBlock } from "./message-row";
+import ThinkingIndicator from "./thinking-indicator";
+import ToolResultCard from "./tool-result-card";
+import { ChatMessage, ToolResultData } from "./types";
 
 test("word count calculation logic", () => {
   const getWordCount = (content?: string) => (content || "").split(/\s+/).filter(Boolean).length;
@@ -196,4 +198,97 @@ test("auto-expand state transition simulation", () => {
   assert.equal(block3.open, false);
   block3.updateStreaming(true);
   assert.equal(block3.open, true, "Should auto-expand when streaming starts");
+});
+
+test("ThinkingBlock collapsed vs expanded accessibility and overflow classes", () => {
+  const collapsedHtml = renderToStaticMarkup(
+    React.createElement(ThinkingBlock, { content: "Step 1", isStreaming: false })
+  );
+  assert.ok(collapsedHtml.includes('aria-hidden="true"'), "Collapsed block should be aria-hidden");
+  assert.ok(collapsedHtml.includes("inert"), "Collapsed block should be inert so links are unfocusable");
+  assert.ok(collapsedHtml.includes("invisible"), "Collapsed block should hide focusable descendants");
+
+  const expandedHtml = renderToStaticMarkup(
+    React.createElement(ThinkingBlock, { content: "Step 1", isStreaming: true })
+  );
+  assert.ok(expandedHtml.includes("overflow-y-auto"), "Expanded thinking block should scroll rather than clip");
+  assert.ok(!expandedHtml.includes("inert="), "Expanded thinking block must remain interactive");
+});
+
+test("MessageRow renders tool result cards outside collapsed ThinkingBlock for Hydrogen", () => {
+  const msg: ChatMessage = {
+    id: "assistant-123",
+    role: "assistant",
+    content: "Here is your document.",
+    thinking: "Planning the document layout",
+    toolResults: [
+      {
+        toolName: "create_document",
+        result: "Document created successfully! Download it here: [report.pdf](/api/download/doc-42)",
+      },
+      {
+        toolName: "web_search",
+        result: "── SOURCE 1 ──\nTitle: Hydrogen Release\nURL: https://example.com/hydrogen\nEvidence: Details here.\n── END SOURCE 1 ──",
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(MessageRow, {
+      msg,
+      isEditing: false,
+      editText: "",
+      setEditText: () => {},
+      setEditingMessageId: () => {},
+      isCopied: false,
+      copyMessage: () => {},
+    })
+  );
+
+  const thinkingBtnIdx = html.indexOf("Thought process");
+  const docCardIdx = html.indexOf("Created Document");
+  const searchCardIdx = html.indexOf("Searched the web");
+  assert.ok(docCardIdx !== -1 && searchCardIdx !== -1, "Tool result cards must render in MessageRow");
+  assert.ok(
+    docCardIdx < thinkingBtnIdx && searchCardIdx < thinkingBtnIdx,
+    "ToolResultCards must render outside collapsed ThinkingBlock so Hydrogen tool outputs remain visible"
+  );
+  assert.ok(html.includes("<button") && html.includes("report.pdf"), "create_document card should render clickable download button");
+});
+
+test("ToolResultCard renders human labels, blocks traversal download links, and shows expand toggle", () => {
+  const safeHtml = renderToStaticMarkup(
+    React.createElement(ToolResultCard, {
+      toolName: "create_document",
+      result: "Document created successfully! Download it here: [spec.md](/api/download/doc-abc)",
+    })
+  );
+  assert.ok(safeHtml.includes("Created Document"));
+  assert.ok(safeHtml.includes("<button") && safeHtml.includes("spec.md"));
+
+  const traversalHtml = renderToStaticMarkup(
+    React.createElement(ToolResultCard, {
+      toolName: "create_document",
+      result: "Bad link: [leak](/api/download/../chats) and " + "x".repeat(220),
+    })
+  );
+  assert.ok(!traversalHtml.includes("leak</button>"), "Must not turn path traversal URL into a download button");
+  assert.ok(traversalHtml.includes("Show more"), "Long non-search tool output should include expand toggle");
+});
+
+test("ThinkingIndicator displays tool-specific labels", () => {
+  const docHtml = renderToStaticMarkup(
+    React.createElement(ThinkingIndicator, { toolName: "create_document" })
+  );
+  assert.ok(docHtml.includes("Creating document…"));
+
+  const pdfHtml = renderToStaticMarkup(
+    React.createElement(ThinkingIndicator, { toolName: "analyze_pdf_visuals" })
+  );
+  assert.ok(pdfHtml.includes("Analyzing PDF visuals…"));
+
+  const spotifyHtml = renderToStaticMarkup(
+    React.createElement(ThinkingIndicator, { toolName: "play_spotify" })
+  );
+  assert.ok(spotifyHtml.includes("Searching Spotify…"));
 });

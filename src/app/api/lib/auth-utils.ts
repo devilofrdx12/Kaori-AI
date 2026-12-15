@@ -54,7 +54,9 @@ export function issueAccessToken(
 
 export function verifyAccessToken(token: string): AuthPayload | null {
   try {
-    return jwt.verify(token, getJwtSecret()) as AuthPayload;
+    const decoded = jwt.verify(token, getJwtSecret());
+    if (!decoded || typeof decoded !== "object") return null;
+    return decoded as AuthPayload;
   } catch {
     return null;
   }
@@ -80,7 +82,7 @@ export function hashPasswordResetCode(email: string, otp: string): string {
 export const COOKIE_BASE = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
-  sameSite: "strict" as const,
+  sameSite: "lax" as const,
   path: "/",
 };
 
@@ -127,29 +129,59 @@ export async function clearAuthCookies() {
   cookieStore.delete(REFRESH_COOKIE);
 }
 
-export async function getSessionUser() {
-  const cookieStore = await cookies();
-  const token = cookieStore.get(ACCESS_COOKIE)?.value;
+export type SessionUser = {
+  id: string;
+  name: string;
+  email: string;
+  is_pro: boolean;
+};
+
+export type SessionLookupDeps = {
+  findUserById: typeof findUserById;
+  findRefreshTokenById: typeof findRefreshTokenById;
+  nowSec?: () => number;
+};
+
+export async function resolveSessionUser(
+  token: string | undefined,
+  deps: SessionLookupDeps = { findUserById, findRefreshTokenById }
+): Promise<SessionUser | null> {
   if (!token) return null;
 
   const payload = verifyAccessToken(token);
   if (!payload) return null;
 
-  const user = await findUserById(payload.userId);
-  if (!user) return null;
-
-  if (typeof payload.tv === "number" && payload.tv !== Number(user.token_version ?? 0)) {
+  if (
+    typeof payload.userId !== "string" ||
+    !payload.userId ||
+    typeof payload.tv !== "number" ||
+    !Number.isFinite(payload.tv) ||
+    typeof payload.sid !== "string" ||
+    !payload.sid
+  ) {
     return null;
   }
 
-  if (typeof payload.sid === "string") {
-    const session = await findRefreshTokenById(payload.sid);
-    if (!session || session.user_id !== user.id || session.expires_at < Math.floor(Date.now() / 1000)) {
-      return null;
-    }
+  const user = await deps.findUserById(payload.userId);
+  if (!user) return null;
+
+  if (payload.tv !== Number(user.token_version ?? 0)) {
+    return null;
+  }
+
+  const session = await deps.findRefreshTokenById(payload.sid);
+  const now = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
+  if (!session || session.user_id !== user.id || session.expires_at < now) {
+    return null;
   }
 
   return { id: user.id, name: user.name, email: user.email, is_pro: user.is_pro === 1 };
+}
+
+export async function getSessionUser(): Promise<SessionUser | null> {
+  const cookieStore = await cookies();
+  const token = cookieStore.get(ACCESS_COOKIE)?.value;
+  return resolveSessionUser(token);
 }
 
 export async function getRefreshTokenCookie(): Promise<string | undefined> {

@@ -10,6 +10,7 @@ import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import katex from "katex";
 import { preprocessMarkdown } from "./markdown-preprocess";
+import { sanitizeSchema as messageRowSanitizeSchema } from "./message-row";
 
 function extractText(value: unknown): string {
   if (typeof value === "string") return value;
@@ -214,4 +215,47 @@ test("unlabeled fenced ASCII diagrams keep pre/code structure intact for CodeBlo
   const html = renderMarkdownHtml(diagram);
   assert.ok(html.includes("<pre><code>"), "Unlabeled fence should emit <pre><code> so newlines/spaces stay preserved");
   assert.ok(html.includes("┌──────────────────────────┐\n│  GROUND CONTROL STATION  │"), "Diagram alignment must stay intact");
+});
+
+test("preprocessMarkdown escapes Rust/TS generic types like Vec<u>, Box<i>, List<s> and multi-line unsafe tags", () => {
+  const md = [
+    "Use `Vec<u>` or prose Vec<u>, Box<i>, List<s>, Option<p>, and keep <b>real bold</b>.",
+    "",
+    "<custom_widget\n  data-x=\"1\">body</custom_widget>",
+  ].join("\n");
+
+  const html = renderMarkdownHtml(md);
+  assert.ok(html.includes("Vec&lt;u&gt;"), "Vec<u> in prose must escape as literal text, not <u> underline");
+  assert.ok(html.includes("Box&lt;i&gt;"), "Box<i> in prose must escape as literal text, not <i> italic");
+  assert.ok(html.includes("List&lt;s&gt;"), "List<s> in prose must escape as literal text, not <s> strikethrough");
+  assert.ok(html.includes("Option&lt;p&gt;"), "Option<p> in prose must escape as literal text");
+  assert.ok(!html.includes("<u>") && !html.includes("<i>") && !html.includes("<s>"), "Generics must not emit HTML styling tags");
+  assert.ok(html.includes("<b>real bold</b>"), "Balanced safe inline HTML tags must remain intact");
+  assert.ok(html.includes("&lt;custom_widget"), "Multi-line unsafe tags must be escaped");
+});
+
+test("inline code like `$foo$` or `$PATH$` stays literal code and does not trigger KaTeX", () => {
+  const md = "Inspect `$foo$`, `$PATH$`, `$my_var$`, and real inline math `$x + y = z$` or $\\frac{1}{2}$.";
+  const html = renderMarkdownHtml(md);
+  assert.ok(html.includes("<code>$foo$</code>"), "Inline code `$foo$` must stay literal code");
+  assert.ok(html.includes("<code>$PATH$</code>"), "Inline code `$PATH$` must stay literal code");
+  assert.ok(html.includes("<code>$my_var$</code>"), "Inline code `$my_var$` must stay literal code");
+  assert.ok(html.includes('class="inline-math"'), "Genuine inline math must still render with KaTeX");
+});
+
+test("MessageRow sanitizeSchema strips dangerous UI-redressing overlay classes from raw HTML div/span", () => {
+  const malicious = '<div class="fixed inset-0 z-[9999] bg-black"><span class="absolute top-0 math-inline">Spoof</span></div>';
+  const html = renderToStaticMarkup(
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm, remarkMath]}
+      rehypePlugins={[rehypeRaw, [rehypeSanitize, messageRowSanitizeSchema]] as any}
+    >
+      {malicious}
+    </ReactMarkdown>
+  );
+  assert.ok(!html.includes("fixed"), "Must strip fixed positioning class");
+  assert.ok(!html.includes("inset-0"), "Must strip inset-0 overlay class");
+  assert.ok(!html.includes("z-[9999]"), "Must strip z-index overlay class");
+  assert.ok(!html.includes("absolute"), "Must strip absolute positioning class");
+  assert.ok(html.includes("math-inline"), "Should preserve allowlisted math classes");
 });

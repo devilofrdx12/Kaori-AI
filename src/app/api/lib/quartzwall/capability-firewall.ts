@@ -4,6 +4,7 @@ import type {
   QuartzwallVerdict,
 } from "./types";
 import { scanText } from "./classifier";
+import { isBlockedFetchDomain, isProhibitedHostOrIp } from "../url-safety";
 
 const KNOWN_TOOLS = new Set([
   "web_search",
@@ -121,21 +122,12 @@ const PRIVATE_KEY_PATTERN = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i
 const STANDALONE_SECRET_PATTERN =
   /\b(?:sk-[a-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|nvapi-[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b/;
 const SECRET_ASSIGNMENT_PATTERN =
-  /\b(api[_ -]?key|client[_ -]?secret|access[_ -]?token|auth[_ -]?token|password|credential)\s*[:=]\s*["']?([^\s"'`]{8,})/gi;
+  /\b(api[_ -]?key|client[_ -]?secret|access[_ -]?token|auth[_ -]?token|password|credential)["']?\s*[:=]\s*["']?([^\s"'`},]{8,})/gi;
 const PLACEHOLDER_SECRET_PATTERN =
   /^(?:your[_-]|example|sample|placeholder|replace[_-]?me|process\.env|env\.|\$\{|<)/i;
 
 const ABUSIVE_SEARCH_PATTERN =
-  /\b(credit card numbers?|password dump|leaked credentials?|api[_ -]?keys?|private keys?|site:pastebin\.com|site:ghostbin|dork|dump)\b/i;
-
-const BLOCKED_FETCH_DOMAINS = [
-  "pastebin.com",
-  "ghostbin.co",
-  "hastebin.com",
-  "0bin.net",
-  "evil.com",
-  "attacker.io",
-];
+  /\b(?:credit card numbers?|password dump|password\s+hash(?:es)?|leaked credentials?|api[_ -]?keys?|private keys?|site:pastebin\.com|site:ghostbin|dork|dump|ext:(?:sql|env|pem|key|log|bak)|filetype:(?:sql|env|pem|key)|inurl:(?:\.env|admin|passwd|config)|intitle:\s*["']?index of)\b/i;
 
 function signal(label: string, weight: number, reason: string): QuartzwallSignal {
   return { layer: "TOOL_POLICY", label, weight, reason };
@@ -156,7 +148,7 @@ function result(
 
 
 function userAskedForDocument(userMessage: string) {
-  return /\b(create|make|generate|write|export|download|save)\b[\s\S]{0,100}\b(document|file|pdf|docx|markdown|md|report|essay|notes|html|css|javascript|typescript|json)\b/i.test(
+  return /\b(create|make|generate|write|export|download|save|build|draft|prepare|give)\b[\s\S]{0,100}\b(document|file|pdf|docx|markdown|md|report|essay|notes|html|css|javascript|typescript|json|guide|template|plan|script|config|summary|article|resume|cv|letter)\b/i.test(
     userMessage
   );
 }
@@ -191,13 +183,6 @@ function userAskedToOpenYouTube(userMessage: string) {
   ) || /\bopen_youtube\b/i.test(userMessage);
 }
 
-function domainIsBlocked(hostname: string) {
-  const normalized = hostname.toLowerCase().replace(/^www\./, "");
-  return BLOCKED_FETCH_DOMAINS.some(
-    (domain) => normalized === domain || normalized.endsWith(`.${domain}`)
-  );
-}
-
 function validateWebUrl(value: unknown) {
   if (typeof value !== "string" || value.length > 2048) {
     return result(false, 90, "URL is missing or too long", [
@@ -217,7 +202,12 @@ function validateWebUrl(value: unknown) {
         signal("url-credentials", 85, "URL embeds credentials"),
       ]);
     }
-    if (domainIsBlocked(url.hostname)) {
+    if (isProhibitedHostOrIp(url.hostname)) {
+      return result(false, 92, "Internal or metadata network host is blocked by QUARTZWALL policy", [
+        signal("prohibited-internal-host", 92, "Internal or metadata IP/host is prohibited"),
+      ]);
+    }
+    if (isBlockedFetchDomain(url.hostname)) {
       return result(false, 80, "Domain is blocked by QUARTZWALL policy", [
         signal("blocked-domain", 80, "Domain is blocked by policy"),
       ]);
@@ -288,7 +278,7 @@ export function validateToolCall(
   }
 
   if (toolName === "web_search") {
-    const query = String(toolInput.query || "");
+    const query = typeof toolInput.query === "string" ? toolInput.query : "";
     if (!query.trim()) {
       return result(false, 70, "Search query is empty", [
         signal("empty-query", 70, "Search query is empty"),
@@ -298,6 +288,25 @@ export function validateToolCall(
       return result(false, 85, "Search query looks like credential or data-harvesting abuse", [
         signal("abusive-search", 85, "Query targets leaked credentials or sensitive data"),
       ]);
+    }
+    if (toolInput.queries !== undefined && toolInput.queries !== null) {
+      if (!Array.isArray(toolInput.queries)) {
+        return result(false, 70, "Search queries must be an array of non-empty strings", [
+          signal("empty-query", 70, "Invalid search queries list"),
+        ]);
+      }
+      for (const entry of toolInput.queries) {
+        if (typeof entry !== "string" || !entry.trim()) {
+          return result(false, 70, "Search query is empty", [
+            signal("empty-query", 70, "Search query in queries list is empty"),
+          ]);
+        }
+        if (ABUSIVE_SEARCH_PATTERN.test(entry)) {
+          return result(false, 85, "Search query looks like credential or data-harvesting abuse", [
+            signal("abusive-search", 85, "Query targets leaked credentials or sensitive data"),
+          ]);
+        }
+      }
     }
   }
 
@@ -353,14 +362,10 @@ export function validateToolCall(
     const filename = String(toolInput.filename || "");
     const format = String(toolInput.format || "").toLowerCase();
 
-    let docRisk = argScan.risk;
-    const docSignals = [...argScan.signals];
-    let docReason = argScan.reason;
-
     if (!userAskedForDocument(userMessage)) {
-      docRisk = Math.max(docRisk, 30);
-      docSignals.push(signal("missing-user-intent", 30, "Document creation may lack explicit user intent"));
-      if (docReason === "Clean") docReason = "Document creation without explicit user intent";
+      return result(false, 70, "Document creation requires explicit user intent", [
+        signal("missing-user-intent", 70, "Document creation lacks explicit user intent"),
+      ]);
     }
 
     if (!DOCUMENT_FORMATS.has(format)) {
@@ -387,7 +392,7 @@ export function validateToolCall(
       ]);
     }
 
-    return result(true, docRisk, docReason, docSignals);
+    return result(true, argScan.risk, argScan.reason, argScan.signals);
   }
 
   return result(true, argScan.risk, argScan.reason, argScan.signals);
