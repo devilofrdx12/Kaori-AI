@@ -60,3 +60,7 @@ Thumbs.db
 /scratch/
 test-*.js
 test-*.mjs
+
+# md-files
+*.md
+!README.md
