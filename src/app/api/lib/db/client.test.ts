@@ -122,11 +122,39 @@ test("isReadOnlySelectSql allows pure SELECT/WITH...SELECT and executeReadWithRe
   assert.equal(isReadOnlySelectSql("SELECT * FROM users WHERE id = ?"), true);
   assert.equal(isReadOnlySelectSql("  -- comment\n  select id from users; "), true);
   assert.equal(isReadOnlySelectSql("WITH recent AS (SELECT id FROM users) SELECT * FROM recent"), true);
+  assert.equal(
+    isReadOnlySelectSql("SELECT id, created_at, updated_at FROM conversations WHERE user_id = ? ORDER BY updated_at DESC"),
+    true
+  );
+  assert.equal(
+    isReadOnlySelectSql("WITH recent AS (SELECT id, created_at, updated_at, deleted_at, inserted_by FROM conversations ORDER BY updated_at DESC) SELECT * FROM recent"),
+    true
+  );
   assert.equal(isReadOnlySelectSql("INSERT INTO users (id) VALUES (?) RETURNING id"), false);
   assert.equal(isReadOnlySelectSql("UPDATE users SET name = ? WHERE id = ? RETURNING *"), false);
   assert.equal(isReadOnlySelectSql("DELETE FROM users WHERE id = ? RETURNING id"), false);
   assert.equal(isReadOnlySelectSql("WITH x AS (SELECT 1) INSERT INTO t VALUES (1)"), false);
   assert.equal(isReadOnlySelectSql("SELECT 1; DROP TABLE users;"), false);
+
+  for (const readSql of [
+    "SELECT id, created_at, updated_at FROM conversations WHERE user_id = ? ORDER BY updated_at DESC",
+    "WITH recent AS (SELECT id, created_at, updated_at FROM conversations ORDER BY updated_at DESC) SELECT * FROM recent",
+  ]) {
+    let attempts = 0;
+    const res = await executeReadWithRetry(readSql, ["u1"], {
+      retryDelayMs: 0,
+      resetClient: () => {},
+      getClient: async () => ({
+        execute: async () => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("HTTP error! status: 404");
+          return okResult([["c1"]]);
+        },
+      }),
+    });
+    assert.equal(attempts, 2, `Realistic read SQL must retry once: ${readSql}`);
+    assert.deepEqual(res.rows, [["c1"]]);
+  }
 
   for (const writeSql of [
     "INSERT INTO users (id) VALUES ('a') RETURNING id",
