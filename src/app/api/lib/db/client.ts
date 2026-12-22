@@ -5,6 +5,7 @@ import {
   type ResultSet,
 } from "@tursodatabase/serverless/compat";
 import { logger } from "../logger";
+import { isQueryTraceEnabled, wrapClientForQueryTrace } from "./query-trace";
 
 let _db: Client | null = null;
 
@@ -35,7 +36,7 @@ export async function getDb(): Promise<Client> {
   if (!_db) {
     _db = createTursoClient();
   }
-  return _db;
+  return isQueryTraceEnabled() ? wrapClientForQueryTrace(_db) : _db;
 }
 
 export function resetDbClient(): void {
