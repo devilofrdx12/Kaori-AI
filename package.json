@@ -12,6 +12,8 @@
     "lint": "eslint",
     "test": "tsx --test \"src/**/*.test.{ts,tsx}\"",
     "migrate": "npx tsx scripts/migrate-json-to-sqlite.ts",
+    "db:migrate": "npx tsx scripts/db-migrate.ts",
+    "db:status": "npx tsx scripts/db-migrate.ts --status",
     "backup": "npx tsx scripts/backup-db.ts",
     "postinstall": "node scripts/patch-braces.js"
   },
