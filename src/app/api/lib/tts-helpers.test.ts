@@ -19,6 +19,7 @@ import {
   LEGACY_FALLBACK_TTS_MODEL,
   parseRetryAfterSeconds,
   resolveRetryAfterSeconds,
+  shouldNegativelyCacheCustomVoice,
 } from "./tts-helpers";
 
 test("getTtsModels defaults to flash-lite primary for both initial and continuation chunks", () => {
@@ -467,4 +468,20 @@ test("createVoiceNegativeCache skips custom voice for 10m after 404, logs once p
   assert.equal(cache.isSkipped(model, customVoice, tAfter), false);
   assert.deepEqual(cache.resolveCandidates(model, customVoice, tAfter), [customVoice, "Leda"]);
   assert.equal(cache.markUnavailable(model, customVoice, tAfter), true);
+});
+
+test("shouldNegativelyCacheCustomVoice triggers on 404 or explicit invalid voice/model 400, never generic 400", () => {
+  assert.equal(shouldNegativelyCacheCustomVoice(404, "Not found"), true);
+  assert.equal(shouldNegativelyCacheCustomVoice(404, undefined), true);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Voice 'voice_abc' not found"), true);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Invalid model specified for TTS"), true);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Unsupported voice name"), true);
+
+  // Generic / unrelated 400s must NOT disable the custom voice.
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Bad request"), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Text exceeds maximum length"), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, ""), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, undefined), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(500, "Voice not found"), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(429, "Quota exceeded"), false);
 });

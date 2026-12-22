@@ -19,6 +19,7 @@ import {
   getTtsModels,
   isGemini38TtsModel,
   resolveRetryAfterSeconds,
+  shouldNegativelyCacheCustomVoice,
   type TtsContentItem,
   type TtsTokenUsage,
 } from "../lib/tts-helpers";
@@ -290,10 +291,17 @@ export async function POST(req: NextRequest) {
           });
           if (result.ok) break;
           if ((result.status === 400 || result.status === 404) && candidateVoice.startsWith("voice_")) {
-            if (customVoiceNegativeCache.markUnavailable(model, candidateVoice)) {
+            if (shouldNegativelyCacheCustomVoice(result.status, result.error)) {
+              if (customVoiceNegativeCache.markUnavailable(model, candidateVoice)) {
+                logger.warn(
+                  { model, status: result.status, userId: user.id },
+                  "Custom Kaori voice unavailable; caching skip for 10m and falling back to Leda"
+                );
+              }
+            } else {
               logger.warn(
                 { model, status: result.status, userId: user.id },
-                "Custom Kaori voice unavailable; caching skip for 10m and falling back to Leda"
+                "Custom Kaori voice returned generic 400; falling back without negative caching"
               );
             }
             continue;

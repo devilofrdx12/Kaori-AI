@@ -414,6 +414,25 @@ export function buildTtsUsageMetadata(args: {
 
 export const CUSTOM_VOICE_NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000;
 
+const INVALID_VOICE_OR_MODEL_400_RE =
+  /\b(?:voice|model)\b.{0,40}\b(?:not found|invalid|unsupported|unknown|unavailable|does not exist)\b|\b(?:not found|invalid|unsupported|unknown|unavailable)\b.{0,40}\b(?:voice|model)\b/i;
+
+/**
+ * Returns true only when a custom voice failure indicates the voice/model
+ * itself is missing or invalid (HTTP 404, or HTTP 400 explicitly naming an
+ * invalid/unknown/unsupported voice or model). Generic 400s must NOT disable it.
+ */
+export function shouldNegativelyCacheCustomVoice(
+  status: number,
+  errorMessage?: string | null
+): boolean {
+  if (status === 404) return true;
+  if (status === 400 && typeof errorMessage === "string") {
+    return INVALID_VOICE_OR_MODEL_400_RE.test(errorMessage);
+  }
+  return false;
+}
+
 export type VoiceNegativeCache = {
   isSkipped(model: string, voice: string, nowMs?: number): boolean;
   /**
