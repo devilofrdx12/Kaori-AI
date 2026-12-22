@@ -63,7 +63,7 @@ export function createSingleFlightRefresh(
   const performRefresh = async (startedAt: number): Promise<boolean> => {
     // If another tab just succeeded while we waited for the lock, reuse the
     // newly set HttpOnly cookies instead of replaying the old refresh token.
-    if (lastSucceededAt >= startedAt) {
+    if (lastSucceededAt > startedAt) {
       return true;
     }
 
@@ -85,7 +85,7 @@ export function createSingleFlightRefresh(
           // Another tab or in-flight request may have just rotated the cookies.
           // Wait briefly and check /api/auth/me before treating the session as lost.
           await delay(conflictRetryMs);
-          if (lastSucceededAt >= startedAt) {
+          if (lastSucceededAt > startedAt) {
             return true;
           }
           const verifyRes = await fetchImpl("/api/auth/me", {
