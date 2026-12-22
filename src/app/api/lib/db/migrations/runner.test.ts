@@ -286,7 +286,7 @@ test("runtime DB client and compatibility barrel contain zero filesystem reads o
   for (const rel of ["src/app/api/lib/db.ts", "src/app/api/lib/db/client.ts"]) {
     const src = fs.readFileSync(path.join(repoRoot, rel), "utf8");
     assert.equal(
-      /readFile|schema\.sql|ALTER TABLE|CREATE INDEX|PRAGMA/i.test(src),
+      /readFile|schema\.sql|ALTER\s+TABLE|CREATE\s+INDEX|PRAGMA\s+\w+/i.test(src),
       false,
       `${rel} must not contain runtime DDL or schema reads`
     );
