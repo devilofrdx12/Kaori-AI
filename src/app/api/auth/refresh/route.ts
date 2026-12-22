@@ -13,9 +13,12 @@ import {
 } from "../../lib/auth-utils";
 import {
   findRefreshTokenByHash,
+  findRefreshTokenRotationByHash,
   deleteRefreshToken,
+  deleteUserRefreshTokens,
   consumeRefreshToken,
   insertRefreshToken,
+  recordRefreshTokenRotation,
   findUserById,
 } from "../../lib/db";
 import { logger } from "../../lib/logger";
@@ -23,7 +26,10 @@ import { logger } from "../../lib/logger";
 /**
  * POST /api/auth/refresh
  * Reads kaori_refresh cookie → validates against DB → issues new tokens.
- * Rotates: deletes old refresh token, issues new one (prevents replay).
+ * Rotates atomically and records a short grace-window entry in
+ * refresh_token_rotations (migration 002) so concurrent requests carrying a
+ * just-rotated token receive REFRESH_CONFLICT without wiping valid cookies,
+ * while replays after the grace window revoke all sessions for that user.
  */
 export async function POST(req: Request) {
   try {
@@ -37,20 +43,39 @@ export async function POST(req: Request) {
       );
     }
 
+    const now = Math.floor(Date.now() / 1000);
     const hash = hashRefreshToken(refreshRaw);
     const stored = await findRefreshTokenByHash(hash);
 
-    // Do NOT clear auth cookies on !stored: without the Phase 2 server-side
-    // rotation grace-window ledger, a missing row may mean a concurrent tab
-    // just rotated this token and already set fresh valid cookies.
     if (!stored) {
+      const rotation = await findRefreshTokenRotationByHash(hash);
+      if (rotation) {
+        if (rotation.grace_expires_at >= now) {
+          // Concurrent request presented a just-rotated token within the grace window.
+          // Do NOT clear cookies; let the client verify / retry with the newly set cookies.
+          return NextResponse.json(
+            { error: "Session refresh already completed", code: "REFRESH_CONFLICT" },
+            { status: 401 }
+          );
+        }
+        // Replay detected after the grace window expired: revoke all sessions for this user.
+        logger.warn({ userId: rotation.user_id }, "Refresh token replay detected after grace window");
+        await deleteUserRefreshTokens(rotation.user_id);
+        await clearAuthCookies();
+        return NextResponse.json(
+          { error: "Invalid or expired refresh token" },
+          { status: 401 }
+        );
+      }
+      // Token is neither active nor in the rotation ledger; return 401 without
+      // clearing cookies so unrelated valid session cookies are never wiped.
       return NextResponse.json(
-        { error: "Invalid or recently rotated refresh token", code: "REFRESH_CONFLICT" },
+        { error: "Invalid or expired refresh token" },
         { status: 401 }
       );
     }
 
-    if (stored.expires_at < Math.floor(Date.now() / 1000)) {
+    if (stored.expires_at < now) {
       await clearAuthCookies();
       return NextResponse.json(
         { error: "Invalid or expired refresh token" },
@@ -86,9 +111,16 @@ export async function POST(req: Request) {
       id: sessionId,
       user_id: stored.user_id,
       token_hash: newHash,
-      expires_at: Math.floor(Date.now() / 1000) + REFRESH_TTL,
+      expires_at: now + REFRESH_TTL,
       user_agent: req.headers.get("user-agent") || undefined,
       ip: getClientIp(req),
+    });
+
+    await recordRefreshTokenRotation({
+      oldTokenHash: hash,
+      userId: user.id,
+      newSessionId: sessionId,
+      nowSec: now,
     });
 
     const newAccess = issueAccessToken(

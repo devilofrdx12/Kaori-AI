@@ -120,19 +120,14 @@ test("no server-side route embeds GOOGLE_GENERATIVE_AI_KEY in a URL query string
   assert.ok(memorySvcSrc.includes('"x-goog-api-key": geminiKey'));
 });
 
-test("refresh route does not clear cookies on !stored or lost consumeRefreshToken race", () => {
+test("refresh route implements grace-window handling and never clears cookies on active conflict", () => {
   const refreshSrc = fs.readFileSync(
     path.join(REPO_ROOT, "src/app/api/auth/refresh/route.ts"),
     "utf8"
   );
-  const notStoredMatch = refreshSrc.match(/if\s*\(!stored\)\s*\{([\s\S]*?)\}/);
-  assert.ok(notStoredMatch, "Expected separate !stored guard in refresh route");
-  assert.equal(
-    notStoredMatch[1].includes("clearAuthCookies"),
-    false,
-    "Missing row (!stored) must not clear cookies until Phase 2 grace-window ledger lands"
-  );
-  assert.ok(notStoredMatch[1].includes("REFRESH_CONFLICT"));
+  assert.ok(refreshSrc.includes("findRefreshTokenRotationByHash"));
+  assert.ok(refreshSrc.includes("recordRefreshTokenRotation"));
+  assert.ok(refreshSrc.includes("grace_expires_at >= now"));
 
   const raceBlockMatch = refreshSrc.match(
     /if\s*\(!\(await consumeRefreshToken\(stored\.id\)\)\)\s*\{([\s\S]*?)\}/
