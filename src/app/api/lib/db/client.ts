@@ -45,6 +45,36 @@ export function resetDbClient(): void {
 const TRANSIENT_READ_PATTERN =
   /http error!\s*status:\s*(?:404|502|503|504)|fetch failed|econnreset|etimedout|socket hang up|network/i;
 
+const WRITE_SQL_KEYWORD_PATTERN =
+  /\b(?:insert|update|delete|replace|alter|drop|create|vacuum|attach|detach|pragma|reindex)\b/i;
+
+/**
+ * Returns true only for single-statement read-only SELECT queries (including
+ * pure WITH ... SELECT CTEs). Strips leading SQL comments and string literals
+ * before inspecting so writes such as INSERT/UPDATE/DELETE ... RETURNING or
+ * data-modifying CTEs are NEVER retried regardless of helper name.
+ */
+export function isReadOnlySelectSql(sql: string): boolean {
+  const withoutComments = sql
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/--[^\r\n]*/g, " ")
+    .trim();
+  if (!withoutComments) return false;
+
+  // Reject multi-statement strings (allow only an optional single trailing semicolon).
+  const withoutStrings = withoutComments.replace(/'(?:''|[^'])*'/g, "''");
+  const normalized = withoutStrings.replace(/;\s*$/, "").trim();
+  if (normalized.includes(";")) return false;
+
+  if (/^select\b/i.test(normalized)) {
+    return !/\breturning\b/i.test(normalized);
+  }
+  if (/^with\b/i.test(normalized)) {
+    return /\bselect\b/i.test(normalized) && !WRITE_SQL_KEYWORD_PATTERN.test(normalized);
+  }
+  return false;
+}
+
 export function isTransientDbReadError(error: unknown, depth = 0): boolean {
   if (!error || typeof error !== "object" || depth > 4) return false;
   const record = error as { message?: unknown; cause?: unknown };
@@ -73,12 +103,13 @@ export async function executeReadWithRetry(
   const getClient = deps?.getClient ?? getDb;
   const resetClient = deps?.resetClient ?? resetDbClient;
   const retryDelayMs = deps?.retryDelayMs ?? 150;
+  const canRetry = isReadOnlySelectSql(sql);
 
   try {
     const db = await getClient();
     return await db.execute({ sql, args });
   } catch (err) {
-    if (!isTransientDbReadError(err)) {
+    if (!canRetry || !isTransientDbReadError(err)) {
       throw err;
     }
     const staleStream = isStaleHttpStreamError(err);

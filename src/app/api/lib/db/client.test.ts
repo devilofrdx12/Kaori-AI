@@ -3,7 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import type { ResultSet } from "@tursodatabase/serverless/compat";
-import { executeReadWithRetry, isTransientDbReadError } from "./client";
+import {
+  executeReadWithRetry,
+  isReadOnlySelectSql,
+  isTransientDbReadError,
+} from "./client";
 
 function okResult(rows: unknown[][] = [["u1"]]): ResultSet {
   return {
@@ -112,4 +116,38 @@ test("run() stays single-attempt (writes are never retried)", () => {
   assert.ok(runMatch);
   assert.equal(runMatch[0].includes("executeReadWithRetry"), false);
   assert.ok(runMatch[0].includes("await db.execute({ sql, args })"));
+});
+
+test("isReadOnlySelectSql allows pure SELECT/WITH...SELECT and executeReadWithRetry NEVER retries RETURNING writes or CTE writes", async () => {
+  assert.equal(isReadOnlySelectSql("SELECT * FROM users WHERE id = ?"), true);
+  assert.equal(isReadOnlySelectSql("  -- comment\n  select id from users; "), true);
+  assert.equal(isReadOnlySelectSql("WITH recent AS (SELECT id FROM users) SELECT * FROM recent"), true);
+  assert.equal(isReadOnlySelectSql("INSERT INTO users (id) VALUES (?) RETURNING id"), false);
+  assert.equal(isReadOnlySelectSql("UPDATE users SET name = ? WHERE id = ? RETURNING *"), false);
+  assert.equal(isReadOnlySelectSql("DELETE FROM users WHERE id = ? RETURNING id"), false);
+  assert.equal(isReadOnlySelectSql("WITH x AS (SELECT 1) INSERT INTO t VALUES (1)"), false);
+  assert.equal(isReadOnlySelectSql("SELECT 1; DROP TABLE users;"), false);
+
+  for (const writeSql of [
+    "INSERT INTO users (id) VALUES ('a') RETURNING id",
+    "UPDATE users SET name = 'b' WHERE id = 'a' RETURNING id",
+    "DELETE FROM refresh_tokens WHERE id = 'a' RETURNING id",
+    "WITH c AS (SELECT 1) INSERT INTO logs VALUES (1)",
+  ]) {
+    let attempts = 0;
+    await assert.rejects(
+      () =>
+        executeReadWithRetry(writeSql, undefined, {
+          retryDelayMs: 0,
+          getClient: async () => ({
+            execute: async () => {
+              attempts += 1;
+              throw new Error("HTTP error! status: 404");
+            },
+          }),
+        }),
+      /404/
+    );
+    assert.equal(attempts, 1, `Write SQL must NEVER be retried: ${writeSql}`);
+  }
 });
