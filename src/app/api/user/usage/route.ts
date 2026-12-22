@@ -34,48 +34,48 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const db = await getDb();
-
-    // Get user spend data
-    const userResult = await db.execute({
-      sql: "SELECT daily_spend_usd, spend_reset_date, is_pro FROM users WHERE id = ?",
-      args: [sessionUser.id],
-    });
-    const user = mapRows<UserRow>(userResult)[0];
-
-    if (!user) {
-      return NextResponse.json({ error: "User not found" }, { status: 404 });
-    }
-
     // Align daily boundary to UTC midnight (matching spend-guard.ts)
     const now = new Date();
     const todayStart = Math.floor(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1000
     );
 
-    // Count today's direct user messages (excluding tool_result continuation turns where tool_use_id is set)
-    const msgResult = await db.execute({
-      sql: `SELECT COUNT(*) as count FROM messages m
-            JOIN conversations c ON m.conversation_id = c.id
-            WHERE c.user_id = ? AND m.role = 'user' AND m.tool_use_id IS NULL AND m.created_at >= ?`,
-      args: [sessionUser.id, todayStart],
-    });
+    const db = await getDb();
+    const [userResult, msgResult, toolResult, breakdownResult] = await db.batch(
+      [
+        {
+          sql: "SELECT daily_spend_usd, spend_reset_date, is_pro FROM users WHERE id = ?",
+          args: [sessionUser.id],
+        },
+        {
+          sql: `SELECT COUNT(*) as count FROM messages m
+                JOIN conversations c ON m.conversation_id = c.id
+                WHERE c.user_id = ? AND m.role = 'user' AND m.tool_use_id IS NULL AND m.created_at >= ?`,
+          args: [sessionUser.id, todayStart],
+        },
+        {
+          sql: `SELECT COUNT(*) as count FROM quartzwall_events
+                WHERE user_id = ? AND type = 'TOOL_CALL_POLICY' AND verdict != 'BLOCKED' AND created_at >= ?`,
+          args: [sessionUser.id, todayStart],
+        },
+        {
+          sql: `SELECT kind, COUNT(*) AS events, COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
+                  COALESCE(SUM(provider_calls), 0) AS provider_calls
+                FROM usage_events WHERE user_id = ? AND created_at >= ? GROUP BY kind`,
+          args: [sessionUser.id, todayStart],
+        },
+      ],
+      "read"
+    );
+
+    const user = mapRows<UserRow>(userResult)[0];
+    if (!user) {
+      return NextResponse.json({ error: "User not found" }, { status: 404 });
+    }
+
     const messagesCount = Number(mapRows<{ count: number }>(msgResult)[0]?.count || 0);
-
-    // Count total tool uses today from QUARTZWALL tool policy logs and tool messages
-    const toolResult = await db.execute({
-      sql: `SELECT COUNT(*) as count FROM quartzwall_events
-            WHERE user_id = ? AND type = 'TOOL_CALL_POLICY' AND verdict != 'BLOCKED' AND created_at >= ?`,
-      args: [sessionUser.id, todayStart],
-    });
     const toolsUsed = Number(mapRows<{ count: number }>(toolResult)[0]?.count || 0);
-
-    const usageBreakdown = mapRows<UsageBreakdownRow>(await db.execute({
-      sql: `SELECT kind, COUNT(*) AS events, COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
-              COALESCE(SUM(provider_calls), 0) AS provider_calls
-            FROM usage_events WHERE user_id = ? AND created_at >= ? GROUP BY kind`,
-      args: [sessionUser.id, todayStart],
-    }));
+    const usageBreakdown = mapRows<UsageBreakdownRow>(breakdownResult);
 
     const isPro = user.is_pro === 1;
     const dailyLimit = isPro ? DAILY_PRO_LIMIT : DAILY_LIMIT;
