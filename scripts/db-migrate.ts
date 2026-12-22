@@ -3,6 +3,7 @@ import { createClient } from "@tursodatabase/serverless/compat";
 import {
   ALL_MIGRATIONS,
   getMigrationStatus,
+  releaseMigrationLock,
   runMigrations,
 } from "../src/app/api/lib/db/migrations";
 
@@ -19,6 +20,7 @@ async function main() {
   const args = new Set(process.argv.slice(2));
   const statusOnly = args.has("--status");
   const dryRun = args.has("--dry-run");
+  const unlockOnly = args.has("--unlock");
 
   const url = process.env.TURSO_DATABASE_URL?.trim();
   const authToken = process.env.TURSO_AUTH_TOKEN?.trim();
@@ -36,6 +38,18 @@ async function main() {
   console.log("Reminder: take a Turso backup/branch before applying migrations to production.");
 
   const db = createClient({ url, authToken });
+
+  if (unlockOnly) {
+    const result = await releaseMigrationLock(db);
+    if (result.released) {
+      console.log(
+        `Released schema_migration_lock (previousOwner=${result.previousOwner}, lockedAt=${result.lockedAt}).`
+      );
+    } else {
+      console.log("No active schema_migration_lock found.");
+    }
+    return;
+  }
 
   if (statusOnly) {
     const status = await getMigrationStatus(db, ALL_MIGRATIONS);

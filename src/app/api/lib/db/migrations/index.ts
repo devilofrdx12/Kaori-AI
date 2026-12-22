@@ -7,5 +7,13 @@ export const ALL_MIGRATIONS: readonly Migration[] = [
   refreshGraceWindowMigration,
 ];
 
-export { getMigrationStatus, runMigrations, computeMigrationChecksum } from "./runner";
+export {
+  STALE_LOCK_SECONDS,
+  computeMigrationChecksum,
+  getMigrationStatus,
+  getPendingMigrationSummary,
+  releaseMigrationLock,
+  runMigrations,
+} from "./runner";
+export { MIGRATION_MANIFEST, type MigrationManifestEntry } from "./manifest";
 export type { AppliedMigrationRow, Migration, MigrationDbClient, MigrationStatus } from "./types";

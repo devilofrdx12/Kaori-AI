@@ -1,9 +1,16 @@
-import fs from "node:fs/promises";
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { mapRows } from "../client";
 import type { Migration, MigrationDbClient } from "./types";
 
-const BASELINE_TABLES = [
+const BASELINE_SQL_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "001_baseline.sql"
+);
+const BASELINE_SQL_SNAPSHOT = fs.readFileSync(BASELINE_SQL_PATH, "utf-8");
+
+export const BASELINE_TABLES = [
   "users",
   "refresh_tokens",
   "password_reset_tokens",
@@ -15,9 +22,15 @@ const BASELINE_TABLES = [
   "memory_settings",
   "memory_events",
   "oauth_tokens",
+  "scheduled_tasks",
+  "monitors",
+  "prompt_templates",
+  "study_sessions",
   "rate_limits",
   "usage_events",
   "quartzwall_events",
+  "tasks",
+  "snippets",
   "documents",
 ] as const;
 
@@ -61,11 +74,34 @@ function isDuplicateColumnError(error: unknown): boolean {
   return error instanceof Error && error.message.toLowerCase().includes("duplicate column");
 }
 
+async function applyMissingColumns(db: MigrationDbClient): Promise<boolean> {
+  const columnCache = new Map<string, Set<string>>();
+  let ranAlter = false;
+
+  for (const alter of LEGACY_COLUMN_ALTERS) {
+    let cols = columnCache.get(alter.table);
+    if (!cols) {
+      cols = await listTableColumns(db, alter.table);
+      columnCache.set(alter.table, cols);
+    }
+    if (!cols.has(alter.column)) {
+      try {
+        await db.execute(alter.sql);
+        ranAlter = true;
+      } catch (error) {
+        if (!isDuplicateColumnError(error)) throw error;
+      }
+      cols.add(alter.column);
+    }
+  }
+  return ranAlter;
+}
+
 export const baselineMigration: Migration = {
   version: "001",
   name: "baseline",
   definition: [
-    "db/schema.sql",
+    BASELINE_SQL_SNAPSHOT.replace(/\r\n/g, "\n"),
     ...LEGACY_COLUMN_ALTERS.map((entry) => entry.sql),
     ...BASELINE_INDEXES,
   ].join("\n"),
@@ -74,63 +110,23 @@ export const baselineMigration: Migration = {
     const hasAllBaselineTables = BASELINE_TABLES.every((t) => existingTables.has(t));
 
     if (hasAllBaselineTables) {
-      // Production-shaped DB already exists: verify additive columns without
-      // touching existing data or executing destructive DDL.
-      const columnCache = new Map<string, Set<string>>();
-      let ranAlter = false;
-
-      for (const alter of LEGACY_COLUMN_ALTERS) {
-        let cols = columnCache.get(alter.table);
-        if (!cols) {
-          cols = await listTableColumns(db, alter.table);
-          columnCache.set(alter.table, cols);
-        }
-        if (!cols.has(alter.column)) {
-          try {
-            await db.execute(alter.sql);
-            ranAlter = true;
-          } catch (error) {
-            if (!isDuplicateColumnError(error)) throw error;
-          }
-          cols.add(alter.column);
-        }
-      }
-
+      // Production-shaped DB already contains all 21 tables: add only missing
+      // legacy columns (if any), otherwise record 001 as baselined cleanly.
+      const ranAlter = await applyMissingColumns(db);
       if (!ranAlter) {
-        // Every baseline table and column already exists — record as baselined.
         return "baselined";
       }
-
       for (const idxSql of BASELINE_INDEXES) {
         await db.execute(idxSql);
       }
       return "applied";
     }
 
-    // Fresh or incomplete DB: apply canonical schema.sql plus idempotent alters & indexes.
-    const schemaPath = path.join(process.cwd(), "db", "schema.sql");
-    const schema = await fs.readFile(schemaPath, "utf-8");
-
+    // Fresh or partially initialized DB: apply snapshotted 001_baseline.sql
+    // (all CREATE TABLE / CREATE INDEX statements are idempotent).
     await db.execute("PRAGMA foreign_keys = ON");
-    await db.executeMultiple(schema);
-
-    const columnCache = new Map<string, Set<string>>();
-    for (const alter of LEGACY_COLUMN_ALTERS) {
-      let cols = columnCache.get(alter.table);
-      if (!cols) {
-        cols = await listTableColumns(db, alter.table);
-        columnCache.set(alter.table, cols);
-      }
-      if (!cols.has(alter.column)) {
-        try {
-          await db.execute(alter.sql);
-        } catch (error) {
-          if (!isDuplicateColumnError(error)) throw error;
-        }
-        cols.add(alter.column);
-      }
-    }
-
+    await db.executeMultiple(BASELINE_SQL_SNAPSHOT);
+    await applyMissingColumns(db);
     for (const idxSql of BASELINE_INDEXES) {
       await db.execute(idxSql);
     }
