@@ -200,6 +200,7 @@ export async function runMigrations(
     nowSec?: () => number;
     dryRun?: boolean;
     staleLockSeconds?: number;
+    onMigration?: (entry: { version: string; name: string; action: "applied" | "baselined" }) => void;
   }
 ): Promise<RunMigrationsResult> {
   const nowSec = options?.nowSec ?? (() => Math.floor(Date.now() / 1000));
@@ -262,7 +263,9 @@ export async function runMigrations(
         args: [migration.version, migration.name, checksum, nowSec()],
       });
 
-      results.push({ version: migration.version, name: migration.name, action });
+      const entry = { version: migration.version, name: migration.name, action };
+      results.push(entry);
+      options?.onMigration?.(entry);
     }
   } finally {
     await db.execute({

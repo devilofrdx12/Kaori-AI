@@ -99,17 +99,38 @@ async function main() {
   }
 
   if (!dryRun) {
+    // Check pending migrations read-only first so no-op reruns skip the confirmation prompt.
+    const status = await getMigrationStatus(db, ALL_MIGRATIONS);
+    if (status.checksumMismatches.length > 0) {
+      const first = status.checksumMismatches[0];
+      throw new Error(
+        `Migration checksum mismatch for ${first.version}: applied=${first.actual} expected=${first.expected}`
+      );
+    }
+    if (status.pending.length === 0) {
+      console.log(`Database is up to date (${status.applied.length} migration(s) already applied).`);
+      return;
+    }
     await confirmTargetDatabase(target.dbName, "applying migrations");
   }
 
-  const outcome = await runMigrations(db, ALL_MIGRATIONS, { dryRun });
+  const outcome = await runMigrations(db, ALL_MIGRATIONS, {
+    dryRun,
+    onMigration: dryRun
+      ? undefined
+      : (entry) => {
+          console.log(`${entry.action.toUpperCase()}: ${entry.version}_${entry.name}`);
+        },
+  });
   if (outcome.results.length === 0) {
     console.log(`Database is up to date (${outcome.skipped} migration(s) already applied).`);
     return;
   }
 
-  for (const r of outcome.results) {
-    console.log(`${dryRun ? "[DRY-RUN] " : ""}${r.action.toUpperCase()}: ${r.version}_${r.name}`);
+  if (dryRun) {
+    for (const r of outcome.results) {
+      console.log(`[DRY-RUN] ${r.action.toUpperCase()}: ${r.version}_${r.name}`);
+    }
   }
   console.log(
     `${dryRun ? "Dry-run complete" : "Migrations complete"}: ${outcome.results.length} processed, ${outcome.skipped} already applied.`
