@@ -4,6 +4,7 @@ import { deleteProject, findProject, getProjectConversationCount, updateProject 
 import { requireProjectOwner } from "../../lib/ownership";
 import { readJsonBodyWithLimit, RequestBodyError } from "../../lib/request-body";
 import { InputValidationError, validateProjectInput } from "../../lib/validation";
+import { handleApiError } from "../../lib/http";
 
 type Context = { params: Promise<{ id: string }> };
 
@@ -30,11 +31,19 @@ function dto(project: NonNullable<Awaited<ReturnType<typeof findProject>>>, chat
 }
 
 export async function GET(_req: NextRequest, context: Context) {
-  const { id } = await context.params;
-  const auth = await authorize(id);
-  if (auth.response) return auth.response;
-  const project = await findProject(id, auth.user.id);
-  return NextResponse.json(dto(project!, await getProjectConversationCount(id, auth.user.id)));
+  try {
+    const { id } = await context.params;
+    const auth = await authorize(id);
+    if (auth.response) return auth.response;
+    const project = await findProject(id, auth.user.id);
+    if (!project) return NextResponse.json({ error: "Project not found" }, { status: 404 });
+    return NextResponse.json(dto(project, await getProjectConversationCount(id, auth.user.id)));
+  } catch (error) {
+    return handleApiError(error, {
+      route: "GET /api/projects/[id]",
+      fallbackError: "Unable to load project right now.",
+    });
+  }
 }
 
 export async function PATCH(req: NextRequest, context: Context) {

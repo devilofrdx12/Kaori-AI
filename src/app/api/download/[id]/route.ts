@@ -36,13 +36,13 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const user = await getSessionUser();
-  if (!user) return new NextResponse("Unauthorized", { status: 401 });
-
-  const { id } = await params;
-  if (!id) return new NextResponse("Document ID required", { status: 400 });
-
   try {
+    const user = await getSessionUser();
+    if (!user) return new NextResponse("Unauthorized", { status: 401 });
+
+    const { id } = await params;
+    if (!id) return new NextResponse("Document ID required", { status: 400 });
+
     const doc = await getDocument(id, user.id);
     if (!doc || doc.user_id !== user.id) {
       return new NextResponse("Document not found", { status: 404 });
@@ -93,8 +93,7 @@ export async function GET(
 
     return new NextResponse("Unsupported format", { status: 400 });
   } catch (err) {
-    console.error("[GET /api/download] Error:", err);
-    logger.error({ err }, "[GET /api/download] Error");
+    logger.error({ err, route: "GET /api/download/[id]" }, "Download generation failed");
     return new NextResponse("Unable to generate download", { status: 500 });
   }
 }

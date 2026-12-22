@@ -9,6 +9,8 @@ import {
 } from "../../lib/url-safety";
 import { checkToolRateLimit } from "../../lib/rate-limit";
 import { readJsonBodyWithLimit, RequestBodyError } from "../../lib/request-body";
+import { logger } from "../../lib/logger";
+import { handleApiError } from "../../lib/http";
 
 const MAX_SEARCH_RESPONSE_BYTES = 1 * 1024 * 1024;
 
@@ -147,22 +149,24 @@ function extractSearchResults(html: string) {
 export async function POST(req: NextRequest) {
   try {
     requireAjax(req);
+
+    const user = await getSessionUser();
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rateCheck = await checkToolRateLimit(user.id, user.is_pro);
+    if (!rateCheck.allowed) {
+      return NextResponse.json(
+        { error: "Tool rate limit reached. Please try again shortly.", retryAfterSec: rateCheck.retryAfterSec },
+        { status: 429 }
+      );
+    }
   } catch (err) {
-    if (err instanceof Response) return err;
-    throw err;
-  }
-
-  const user = await getSessionUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const rateCheck = await checkToolRateLimit(user.id, user.is_pro);
-  if (!rateCheck.allowed) {
-    return NextResponse.json(
-      { error: "Tool rate limit reached. Please try again shortly.", retryAfterSec: rateCheck.retryAfterSec },
-      { status: 429 }
-    );
+    return handleApiError(err, {
+      route: "POST /api/tools/web-search",
+      fallbackError: "Search failed",
+    });
   }
 
   try {
@@ -198,7 +202,10 @@ export async function POST(req: NextRequest) {
         });
         if (!resp.ok) {
           const errText = await resp.text().catch(() => "");
-          console.error(`[web-search] Tavily error ${resp.status} for "${searchQuery}":`, errText.slice(0, 200));
+          logger.error(
+            { status: resp.status, body: errText.slice(0, 200) },
+            "Tavily search error"
+          );
           return null;
         }
         return { searchQuery, data: await resp.json() };

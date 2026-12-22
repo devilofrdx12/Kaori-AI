@@ -2,11 +2,19 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser, requireAjax } from "../lib/auth-utils";
 import { getMemorySettings, updateMemorySettings } from "../lib/memory/service";
 import { readJsonBodyWithLimit, RequestBodyError } from "../lib/request-body";
+import { handleApiError } from "../lib/http";
 
 export async function GET() {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  return NextResponse.json(await getMemorySettings(user.id));
+  try {
+    const user = await getSessionUser();
+    if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json(await getMemorySettings(user.id));
+  } catch (error) {
+    return handleApiError(error, {
+      route: "GET /api/memory-settings",
+      fallbackError: "Unable to load memory settings right now.",
+    });
+  }
 }
 
 export async function PATCH(req: NextRequest) {

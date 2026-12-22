@@ -8,8 +8,8 @@ import {
 } from "../lib/db";
 import { validateConversationTitle } from "../lib/validation";
 import { requireProjectOwner } from "../lib/ownership";
-import { readJsonBodyWithLimit, RequestBodyError } from "../lib/request-body";
-import { logger } from "../lib/logger";
+import { readJsonBodyWithLimit } from "../lib/request-body";
+import { handleApiError } from "../lib/http";
 
 export async function GET() {
   try {
@@ -35,8 +35,10 @@ export async function GET() {
 
     return NextResponse.json(convs);
   } catch (err) {
-    logger.error({ err }, "[GET /api/chats] Error");
-    return NextResponse.json({ error: "Unable to load chats right now." }, { status: 500 });
+    return handleApiError(err, {
+      route: "GET /api/chats",
+      fallbackError: "Unable to load chats right now.",
+    });
   }
 }
 
@@ -69,28 +71,29 @@ export async function POST(req: NextRequest) {
       updatedAt: new Date(conv.updated_at * 1000).toISOString(),
     });
   } catch (error) {
-    if (error instanceof Response) return error;
-    if (error instanceof RequestBodyError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Unable to create chat" }, { status: 500 });
+    return handleApiError(error, {
+      route: "POST /api/chats",
+      fallbackError: "Unable to create chat",
+    });
   }
 }
 
 export async function DELETE(req: NextRequest) {
   try {
     requireAjax(req);
+
+    const user = await getSessionUser();
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    await deleteUserConversations(user.id);
+
+    return NextResponse.json({ success: true });
   } catch (err) {
-    if (err instanceof Response) return err;
-    throw err;
+    return handleApiError(err, {
+      route: "DELETE /api/chats",
+      fallbackError: "Unable to delete chats right now.",
+    });
   }
-
-  const user = await getSessionUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  await deleteUserConversations(user.id);
-
-  return NextResponse.json({ success: true });
 }
