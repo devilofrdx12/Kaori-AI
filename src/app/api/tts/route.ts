@@ -13,6 +13,7 @@ import {
   buildTtsUsageMetadata,
   calculateTtsCostUsd,
   canCascadeTtsFallback,
+  createVoiceNegativeCache,
   extractGenerateContentTokenUsage,
   extractInteractionsTokenUsage,
   getTtsModels,
@@ -24,6 +25,7 @@ import {
 
 const ALLOWED_VOICES = new Set(["Leda", "Aoede", "Kore", "Zephyr", "Puck", "Charon", "ja-jp-assistant-7"]);
 const TTS_RESERVE_USD = 0.01;
+const customVoiceNegativeCache = createVoiceNegativeCache();
 
 function getDefaultVoiceName(): string {
   const designedVoice = (process.env.KAORI_TTS_VOICE_ID || "").trim();
@@ -275,7 +277,7 @@ export async function POST(req: NextRequest) {
       let result: TtsSynthesizeResult;
 
       if (isGemini38TtsModel(model)) {
-        const candidateVoices = voiceName.startsWith("voice_") ? [voiceName, "Leda"] : [voiceName];
+        const candidateVoices = customVoiceNegativeCache.resolveCandidates(model, voiceName);
 
         result = { ok: false, status: 500, error: "TTS generation failed" };
         for (const candidateVoice of candidateVoices) {
@@ -288,7 +290,12 @@ export async function POST(req: NextRequest) {
           });
           if (result.ok) break;
           if ((result.status === 400 || result.status === 404) && candidateVoice.startsWith("voice_")) {
-            logger.warn({ model, status: result.status, userId: user.id }, "Custom Kaori voice unavailable; falling back to Leda");
+            if (customVoiceNegativeCache.markUnavailable(model, candidateVoice)) {
+              logger.warn(
+                { model, status: result.status, userId: user.id },
+                "Custom Kaori voice unavailable; caching skip for 10m and falling back to Leda"
+              );
+            }
             continue;
           }
           break;

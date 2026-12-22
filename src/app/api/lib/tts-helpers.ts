@@ -411,3 +411,51 @@ export function buildTtsUsageMetadata(args: {
       : {}),
   };
 }
+
+export const CUSTOM_VOICE_NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export type VoiceNegativeCache = {
+  isSkipped(model: string, voice: string, nowMs?: number): boolean;
+  /**
+   * Marks `(model, voice)` unavailable for `ttlMs`.
+   * Returns `true` only once per cache window so callers log once per window.
+   */
+  markUnavailable(model: string, voice: string, nowMs?: number): boolean;
+  resolveCandidates(model: string, voice: string, nowMs?: number): string[];
+};
+
+export function createVoiceNegativeCache(
+  ttlMs = CUSTOM_VOICE_NEGATIVE_CACHE_TTL_MS
+): VoiceNegativeCache {
+  const entries = new Map<string, number>();
+  const keyFor = (model: string, voice: string) => `${model}::${voice}`;
+
+  const isSkipped = (model: string, voice: string, nowMs = Date.now()): boolean => {
+    const key = keyFor(model, voice);
+    const expiresAt = entries.get(key);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= nowMs) {
+      entries.delete(key);
+      return false;
+    }
+    return true;
+  };
+
+  const markUnavailable = (model: string, voice: string, nowMs = Date.now()): boolean => {
+    const key = keyFor(model, voice);
+    const existing = entries.get(key);
+    if (existing !== undefined && existing > nowMs) {
+      return false;
+    }
+    entries.set(key, nowMs + ttlMs);
+    return true;
+  };
+
+  const resolveCandidates = (model: string, voice: string, nowMs = Date.now()): string[] => {
+    if (!voice.startsWith("voice_")) return [voice];
+    if (isSkipped(model, voice, nowMs)) return ["Leda"];
+    return [voice, "Leda"];
+  };
+
+  return { isSkipped, markUnavailable, resolveCandidates };
+}
