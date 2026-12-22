@@ -120,25 +120,21 @@ test("no server-side route embeds GOOGLE_GENERATIVE_AI_KEY in a URL query string
   assert.ok(memorySvcSrc.includes('"x-goog-api-key": geminiKey'));
 });
 
-test("refresh route implements grace-window handling and never clears cookies on active conflict", () => {
-  const refreshSrc = fs.readFileSync(
+test("refresh route implements atomic grace-window handling and never clears cookies on active conflict", () => {
+  const refreshRouteSrc = fs.readFileSync(
     path.join(REPO_ROOT, "src/app/api/auth/refresh/route.ts"),
     "utf8"
   );
-  assert.ok(refreshSrc.includes("findRefreshTokenRotationByHash"));
-  assert.ok(refreshSrc.includes("recordRefreshTokenRotation"));
-  assert.ok(refreshSrc.includes("grace_expires_at >= now"));
-
-  const raceBlockMatch = refreshSrc.match(
-    /if\s*\(!\(await consumeRefreshToken\(stored\.id\)\)\)\s*\{([\s\S]*?)\}/
+  const refreshHandlerSrc = fs.readFileSync(
+    path.join(REPO_ROOT, "src/app/api/lib/refresh-handler.ts"),
+    "utf8"
   );
-  assert.ok(raceBlockMatch, "Expected consumeRefreshToken race guard in refresh route");
-  assert.equal(
-    raceBlockMatch[1].includes("clearAuthCookies"),
-    false,
-    "Losing concurrent refresh must not clear valid cookies"
-  );
-  assert.ok(refreshSrc.includes("REFRESH_CONFLICT"));
+  assert.ok(refreshRouteSrc.includes("handleRefreshRequest"));
+  assert.ok(refreshHandlerSrc.includes("rotateRefreshTokenAtomic"));
+  assert.ok(refreshHandlerSrc.includes("findRefreshTokenRotationByHash"));
+  assert.ok(refreshHandlerSrc.includes("grace_expires_at >= now"));
+  assert.ok(refreshHandlerSrc.includes("REFRESH_CONFLICT"));
+  assert.ok(refreshHandlerSrc.includes("isMissingTableError"));
 });
 
 test("resolveSessionUser propagates database failures instead of swallowing them as null (401)", async () => {

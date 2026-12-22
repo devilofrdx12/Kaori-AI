@@ -62,6 +62,7 @@ export {
 } from "./db/repositories/memories.repository";
 
 export {
+  DEFAULT_REFRESH_TTL_SEC,
   REFRESH_GRACE_WINDOW_SEC,
   consumePasswordResetToken,
   consumeRefreshToken,
@@ -75,7 +76,9 @@ export {
   findRefreshTokenRotationByHash,
   insertPasswordResetToken,
   insertRefreshToken,
+  isMissingTableError,
   recordRefreshTokenRotation,
+  rotateRefreshTokenAtomic,
   type DBPasswordResetToken,
   type DBRefreshToken,
   type DBRefreshTokenRotation,
