@@ -40,7 +40,17 @@ export async function POST(req: Request) {
     const hash = hashRefreshToken(refreshRaw);
     const stored = await findRefreshTokenByHash(hash);
 
-    if (!stored || stored.expires_at < Math.floor(Date.now() / 1000)) {
+    // Do NOT clear auth cookies on !stored: without the Phase 2 server-side
+    // rotation grace-window ledger, a missing row may mean a concurrent tab
+    // just rotated this token and already set fresh valid cookies.
+    if (!stored) {
+      return NextResponse.json(
+        { error: "Invalid or recently rotated refresh token", code: "REFRESH_CONFLICT" },
+        { status: 401 }
+      );
+    }
+
+    if (stored.expires_at < Math.floor(Date.now() / 1000)) {
       await clearAuthCookies();
       return NextResponse.json(
         { error: "Invalid or expired refresh token" },
@@ -61,10 +71,11 @@ export async function POST(req: Request) {
 
     // Atomically consume the old token. This prevents concurrent requests from
     // replaying one refresh token and each receiving a valid replacement.
+    // Do NOT clear auth cookies on a lost race: a concurrent winner may have
+    // already rotated and set fresh valid cookies in the browser.
     if (!(await consumeRefreshToken(stored.id))) {
-      await clearAuthCookies();
       return NextResponse.json(
-        { error: "Invalid or expired refresh token" },
+        { error: "Session refresh already in progress", code: "REFRESH_CONFLICT" },
         { status: 401 }
       );
     }

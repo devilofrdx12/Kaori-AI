@@ -1,3 +1,5 @@
+import { silentRefresh } from "@/lib/auth-refresh";
+
 export type AuthUser = { id: string; name: string; email: string };
 
 // ── CSRF header on all API calls ──
@@ -23,13 +25,9 @@ export async function me(): Promise<AuthUser | null> {
     });
 
     if (res.status === 401) {
-      // Try silent refresh
-      const refreshRes = await fetch("/api/auth/refresh", {
-        method: "POST",
-        credentials: "include",
-        headers: AJAX_HEADERS,
-      });
-      if (refreshRes.ok) {
+      // Single-flight silent refresh (shared across chat-api, workspace-api, auth)
+      const refreshed = await silentRefresh();
+      if (refreshed) {
         // Retry /me
         const retryRes = await fetch("/api/auth/me", {
           credentials: "include",
