@@ -87,7 +87,7 @@ function createTestHarness(initialNow = 1_700_000_000) {
       activeTokens.delete(params.oldTokenId);
       const cutoff = (params.nowSec ?? now) - (params.refreshTtlSec ?? 7 * 24 * 60 * 60);
       for (const [h, r] of rotations) {
-        if (r.rotated_at < cutoff) rotations.delete(h);
+        if (r.grace_expires_at < cutoff) rotations.delete(h);
       }
       return true;
     },
@@ -211,4 +211,80 @@ test("missing refresh_token_rotations table falls back cleanly without breaking 
   assert.equal(res.status, 200);
   assert.equal(h.setCookiesCount, 1);
   assert.equal(h.activeTokens.size, 1);
+});
+
+test("rotateRefreshTokenAtomic purges ledger rows using indexed grace_expires_at instead of rotated_at", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const repoSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/app/api/lib/db/repositories/auth-tokens.repository.ts"),
+    "utf8"
+  );
+  assert.equal(
+    repoSrc.includes("WHERE rotated_at < ?"),
+    false,
+    "Ledger purge must not filter on unindexed rotated_at"
+  );
+  const matches = repoSrc.match(/DELETE FROM refresh_token_rotations WHERE grace_expires_at < \?/g) || [];
+  assert.equal(matches.length, 2, "Expected both rotateRefreshTokenAtomic and recordRefreshTokenRotation to purge by grace_expires_at");
+
+  // Behavioral check: old entry past REFRESH_TTL is purged, recent expired-grace entry is retained.
+  const now = 1_701_000_000;
+  const ttl = 7 * 24 * 60 * 60;
+  const h = createTestHarness(now);
+  h.rotations.set("hash:ancient", {
+    old_token_hash: "hash:ancient",
+    user_id: "u1",
+    new_session_id: "s-old",
+    rotated_at: now - ttl - 100,
+    grace_expires_at: now - ttl - 70,
+  });
+  h.rotations.set("hash:recent-replay", {
+    old_token_hash: "hash:recent-replay",
+    user_id: "u1",
+    new_session_id: "s-recent",
+    rotated_at: now - 120,
+    grace_expires_at: now - 90,
+  });
+  h.seedToken("cookie-purge", "u1", now + 3600);
+
+  const res = await handleRefreshRequest(h.makeReq(), h.makeDeps("cookie-purge"));
+  assert.equal(res.status, 200);
+  assert.equal(h.rotations.has("hash:ancient"), false, "Ancient ledger row should be purged");
+  assert.equal(h.rotations.has("hash:recent-replay"), true, "Recent row inside REFRESH_TTL must be retained for replay detection");
+});
+
+test("health route returns only { upToDate }, caches ~60s, and reports 503 when migrations are pending", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const healthSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/app/api/health/route.ts"),
+    "utf8"
+  );
+  assert.ok(healthSrc.includes("MIGRATION_CHECK_CACHE_MS = 60_000"));
+  assert.ok(healthSrc.includes("migrations: { upToDate: false }"));
+  assert.ok(healthSrc.includes("migrations: { upToDate: true }"));
+  assert.equal(healthSrc.includes("appliedCount"), false, "Must not expose appliedCount");
+  assert.equal(healthSrc.includes("pendingCount"), false, "Must not expose pendingCount");
+  assert.ok(healthSrc.includes("{ status: 503 }"));
+});
+
+test("missing-table fallback paths log logger.error", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const handlerSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/app/api/lib/refresh-handler.ts"),
+    "utf8"
+  );
+  const fallbackIdx = handlerSrc.indexOf("isMissingTableError(ledgerErr");
+  assert.ok(fallbackIdx > 0);
+  const fallbackSlice = handlerSrc.slice(fallbackIdx, fallbackIdx + 400);
+  assert.ok(fallbackSlice.includes("logger.error("));
+  assert.equal(fallbackSlice.includes("logger.warn("), false);
+
+  const repoSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/app/api/lib/db/repositories/auth-tokens.repository.ts"),
+    "utf8"
+  );
+  assert.equal(repoSrc.includes("logger.warn("), false, "All ledger fallback logs in auth-tokens.repository.ts must use logger.error");
 });

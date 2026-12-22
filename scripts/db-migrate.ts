@@ -1,4 +1,6 @@
 import "dotenv/config";
+import readline from "node:readline/promises";
+import { stdin as input, stdout as output } from "node:process";
 import { createClient } from "@tursodatabase/serverless/compat";
 import {
   ALL_MIGRATIONS,
@@ -7,12 +9,30 @@ import {
   runMigrations,
 } from "../src/app/api/lib/db/migrations";
 
-function formatRedactedTarget(url: string): string {
+function parseTargetInfo(url: string): { hostname: string; dbName: string } {
   try {
     const parsed = new URL(url);
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    const hostname = parsed.host || parsed.pathname || "<unknown-host>";
+    const firstLabel = parsed.hostname ? parsed.hostname.split(".")[0] : "";
+    const dbName = firstLabel || parsed.pathname.replace(/^\/+/, "") || hostname;
+    return { hostname, dbName };
   } catch {
-    return "<configured-url>";
+    return { hostname: "<configured-url>", dbName: "confirm" };
+  }
+}
+
+async function confirmTargetDatabase(dbName: string, actionLabel: string): Promise<void> {
+  const rl = readline.createInterface({ input, output });
+  try {
+    const answer = (
+      await rl.question(`Type "${dbName}" to confirm ${actionLabel}: `)
+    ).trim();
+    if (answer !== dbName) {
+      console.error(`Confirmation mismatch (got "${answer}", expected "${dbName}"). Aborting.`);
+      process.exit(1);
+    }
+  } finally {
+    rl.close();
   }
 }
 
@@ -34,12 +54,14 @@ async function main() {
     process.exit(1);
   }
 
-  console.log(`Target database: ${formatRedactedTarget(url)}`);
+  const target = parseTargetInfo(url);
+  console.log(`Target database hostname: ${target.hostname}`);
   console.log("Reminder: take a Turso backup/branch before applying migrations to production.");
 
   const db = createClient({ url, authToken });
 
   if (unlockOnly) {
+    await confirmTargetDatabase(target.dbName, "releasing schema_migration_lock");
     const result = await releaseMigrationLock(db);
     if (result.released) {
       console.log(
@@ -74,6 +96,10 @@ async function main() {
       process.exitCode = 2;
     }
     return;
+  }
+
+  if (!dryRun) {
+    await confirmTargetDatabase(target.dbName, "applying migrations");
   }
 
   const outcome = await runMigrations(db, ALL_MIGRATIONS, { dryRun });

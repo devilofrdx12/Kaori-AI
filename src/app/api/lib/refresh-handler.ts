@@ -154,7 +154,7 @@ export async function handleRefreshRequest(
         throw ledgerErr;
       }
       // Missing migration 002 must not break auth refresh: fall back to legacy atomic delete + insert.
-      logger.warn(
+      logger.error(
         { err: ledgerErr, userId: user.id },
         "refresh_token_rotations table missing; falling back to legacy refresh rotation"
       );

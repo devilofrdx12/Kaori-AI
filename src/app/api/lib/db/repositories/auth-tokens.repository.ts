@@ -156,7 +156,7 @@ export async function rotateRefreshTokenAtomic(params: {
         args: [params.oldTokenId, params.oldTokenHash, params.newToken.id],
       },
       {
-        sql: "DELETE FROM refresh_token_rotations WHERE rotated_at < ?",
+        sql: "DELETE FROM refresh_token_rotations WHERE grace_expires_at < ?",
         args: [now - refreshTtl],
       },
     ],
@@ -195,14 +195,14 @@ export async function recordRefreshTokenRotation(rotation: {
           ],
         },
         {
-          sql: "DELETE FROM refresh_token_rotations WHERE rotated_at < ?",
+          sql: "DELETE FROM refresh_token_rotations WHERE grace_expires_at < ?",
           args: [now - refreshTtl],
         },
       ],
       "write"
     );
   } catch (err) {
-    logger.warn(
+    logger.error(
       { err, userId: rotation.userId },
       "Failed to write refresh_token_rotations ledger; continuing without grace entry"
     );
@@ -218,7 +218,7 @@ export async function findRefreshTokenRotationByHash(
       [oldTokenHash]
     );
   } catch (err) {
-    logger.warn(
+    logger.error(
       { err },
       "Failed to read refresh_token_rotations ledger; continuing without grace lookup"
     );
@@ -238,7 +238,7 @@ export async function deleteUserRefreshTokens(userId: string) {
     );
   } catch (err) {
     if (isMissingTableError(err, "refresh_token_rotations")) {
-      logger.warn({ userId }, "refresh_token_rotations table missing; deleting active refresh tokens only");
+      logger.error({ userId }, "refresh_token_rotations table missing; deleting active refresh tokens only");
       await run("DELETE FROM refresh_tokens WHERE user_id = ?", [userId]);
       return;
     }
