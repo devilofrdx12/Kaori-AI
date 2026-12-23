@@ -88,7 +88,7 @@ function isStaleHttpStreamError(error: unknown, depth = 0): boolean {
   if (!error || typeof error !== "object" || depth > 4) return false;
   const record = error as { message?: unknown; cause?: unknown };
   const msg = typeof record.message === "string" ? record.message : "";
-  if (/http error!\s*status:\s*(?:404|502|503|504)/i.test(msg)) return true;
+  if (/http error!\s*status:\s*404/i.test(msg)) return true;
   return record.cause ? isStaleHttpStreamError(record.cause, depth + 1) : false;
 }
 

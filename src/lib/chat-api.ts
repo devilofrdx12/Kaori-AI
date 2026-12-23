@@ -244,7 +244,7 @@ export async function sendMessage({
   onResetStream?: () => void;
   onThinking?: (chunk: string) => void;
   onToolStart?: (tool: string) => void;
-  onToolExecuting?: (tool: string, input?: unknown) => void;
+  onToolExecuting?: (tool: string) => void;
   onActionProposal?: (action: ActionProposal) => void;
   onToolResult?: (tool: string, result: string, input?: any) => void;
   onCouncilStatus?: (status: { phase: string; message?: string; model?: string; status?: string; models?: { model: string; label: string; status: string; role?: "prompt-refiner" | "answer-model" }[]; activities?: { id: string; model: string; label: string; kind: "prompt-refinement" | "draft" | "peer-review"; status: "working" | "complete" | "unavailable"; content?: string; summary?: string; truncated?: boolean }[]; activity?: { id: string; model: string; label: string; kind: "prompt-refinement" | "draft" | "peer-review"; status: "working" | "complete" | "unavailable"; content?: string; summary?: string; truncated?: boolean } }) => void;
@@ -404,7 +404,7 @@ export async function sendMessage({
               break;
             case "tool_executing":
               flush();
-              onToolExecuting?.(event.tool, event.input);
+              onToolExecuting?.(event.tool);
               break;
             case "action_proposal":
               if (

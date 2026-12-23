@@ -9,6 +9,8 @@ import ModelCouncilProgress, { type CouncilStatus } from "./model-council-progre
 import type { ConnectionStatus } from "@/lib/chat-api";
 import { extractThinkingAndContent, stripXmlToolCalls } from "@/lib/utils";
 import TypingIndicator from "./typing-indicator";
+import ThinkingIndicator from "./thinking-indicator";
+import ToolResultCard from "./tool-result-card";
 import { MessageRow } from "./message-row";
 
 
@@ -17,7 +19,6 @@ export default function MessageArea({
   messages = [],
   typing,
   toolInProgress,
-  toolInProgressInput,
   toolResults,
   connectionStatus = "online",
   streamingText,
@@ -35,8 +36,7 @@ export default function MessageArea({
   messages?: ChatMessage[];
   typing: boolean;
   toolInProgress?: string | null;
-  toolInProgressInput?: unknown;
-  toolResults?: { tool: string; result: unknown; input?: unknown }[];
+  toolResults?: { tool: string; result: string; input?: unknown }[];
   connectionStatus?: ConnectionStatus;
   streamingText?: string;
   streamingThinking?: string;
@@ -68,8 +68,7 @@ export default function MessageArea({
   }, [messages]);
 
   const allMessages = useMemo(() => {
-    const hasStreamingTools = Boolean(toolInProgress || (toolResults && toolResults.length > 0));
-    if (!streamingText && !streamingThinking && !hasStreamingTools) {
+    if (!streamingText && !streamingThinking) {
       return cleanedHistoricalMessages;
     }
 
@@ -89,7 +88,7 @@ export default function MessageArea({
           : undefined,
       },
     ];
-  }, [cleanedHistoricalMessages, streamingText, streamingThinking, toolResults, toolInProgress]);
+  }, [cleanedHistoricalMessages, streamingText, streamingThinking, toolResults]);
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyMessage = useCallback(async (id: string, text: string) => {
@@ -142,8 +141,6 @@ export default function MessageArea({
         isCopied={copiedId === msg.id}
         copyMessage={copyMessage}
         streamingThinking={msg.id === "__streaming__" ? streamingThinking : undefined}
-        toolInProgress={msg.id === "__streaming__" ? toolInProgress : undefined}
-        toolInProgressInput={msg.id === "__streaming__" ? toolInProgressInput : undefined}
         onRegenerate={handleRegenerate}
         isSpeaking={playingMessageId === msg.id}
         isLoadingVoice={loadingMessageId === msg.id}
@@ -225,12 +222,20 @@ export default function MessageArea({
                 </div>
               )}
 
+              {/* Tool results — only show before text or thinking starts streaming */}
+              {!streamingText && !streamingThinking && toolResults?.map((tr, i) => (
+                <ToolResultCard key={`tr-${i}`} toolName={tr.tool} result={tr.result} input={tr.input} />
+              ))}
+
+              {/* Tool in progress */}
+              {toolInProgress && connectionStatus === "online" && <ThinkingIndicator toolName={toolInProgress} />}
+
               {councilStatus && connectionStatus === "online" && (
                 <ModelCouncilProgress status={councilStatus} onDismiss={onDismissCouncil} />
               )}
 
-              {/* Typing indicator — hidden when streaming, thinking, tool call, or offline banner is shown */}
-              {typing && connectionStatus === "online" && !streamingText && !streamingThinking && !toolInProgress && !(toolResults && toolResults.length > 0) && <TypingIndicator />}
+              {/* Typing indicator — hidden when thinking block or offline banner is shown */}
+              {typing && connectionStatus === "online" && !streamingText && !streamingThinking && !toolInProgress && <TypingIndicator />}
 
               {/* End of conversation marker */}
               {!typing && !toolInProgress && allMessages.length > 0 && (

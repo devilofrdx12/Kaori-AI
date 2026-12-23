@@ -11,11 +11,7 @@ import { decryptContent } from "../../lib/crypto";
 import { validateConversationTitle } from "../../lib/validation";
 import { logger } from "../../lib/logger";
 import { readJsonBodyWithLimit, RequestBodyError } from "../../lib/request-body";
-import {
-  extractThinkingAndContent,
-  parseStoredMessageContent,
-  pickSafeToolDisplayInput,
-} from "../../lib/chat-helpers";
+import { extractThinkingAndContent, parseStoredMessageContent } from "../../lib/chat-helpers";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -75,7 +71,7 @@ export async function GET(_req: NextRequest, { params }: Params) {
       const m = rawMessages[i];
       let content = m.content;
       let thinking: string | undefined = undefined;
-      let toolResults: Array<{ toolName: string; result: unknown; input?: Record<string, unknown> }> | undefined;
+      let toolResults: Array<{ toolName: string; result: unknown }> | undefined;
       let skip = false;
 
       const parsedResult = parseStoredMessageContent(m.role, m.content, m.tool_use_id);
@@ -97,13 +93,7 @@ export async function GET(_req: NextRequest, { params }: Params) {
 
           const toolUseBlocks = blocks.filter((b) => b.type === "tool_use");
           const toolMap = new Map(
-            toolUseBlocks.map((b) => [
-              String(b.id || ""),
-              {
-                name: String(b.name || "tool"),
-                input: pickSafeToolDisplayInput(String(b.name || "tool"), b.input),
-              },
-            ])
+            toolUseBlocks.map((b) => [String(b.id || ""), String(b.name || "tool")])
           );
 
           if (i + 1 < rawMessages.length && rawMessages[i + 1].role === "user") {
@@ -112,14 +102,10 @@ export async function GET(_req: NextRequest, { params }: Params) {
             if (nextParsed.isStructuredBlocks) {
               const resultBlocks = nextParsed.blocks.filter((b) => b.type === "tool_result");
               if (resultBlocks.length > 0) {
-                toolResults = resultBlocks.map((r) => {
-                  const meta = toolMap.get(String(r.tool_use_id || ""));
-                  return {
-                    toolName: meta?.name || "tool",
-                    result: r.content,
-                    ...(meta?.input ? { input: meta.input } : {}),
-                  };
-                });
+                toolResults = resultBlocks.map((r) => ({
+                  toolName: toolMap.get(String(r.tool_use_id || "")) || "tool",
+                  result: r.content,
+                }));
               }
             }
           }

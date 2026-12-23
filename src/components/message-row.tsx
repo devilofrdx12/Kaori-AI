@@ -12,11 +12,7 @@ import katex from "katex";
 import { Copy, Check, User, Pencil, ChevronDown, Brain, RotateCcw, Download, Globe, Volume2, Square, Loader2 } from "lucide-react";
 import { ChatMessage, ToolResultData, UploadFile } from "./types";
 import CodeBlock from "./code-block";
-import ToolResultCard, {
-  SourcesFooterPill,
-  ToolResultTimeline,
-  collectUniqueSources,
-} from "./tool-result-card";
+import ToolResultCard from "./tool-result-card";
 import { preprocessMarkdown } from "./markdown-preprocess";
 import { getSafeDownloadUrl } from "@/lib/utils";
 import type { Components } from "react-markdown";
@@ -334,8 +330,6 @@ export const MessageRow = memo((
     isCopied,
     copyMessage,
     streamingThinking,
-    toolInProgress,
-    toolInProgressInput,
     onRegenerate,
     isSpeaking,
     isLoadingVoice,
@@ -350,15 +344,12 @@ export const MessageRow = memo((
     isCopied: boolean;
     copyMessage: (id: string, text: string) => void;
     streamingThinking?: string;
-    toolInProgress?: string | null;
-    toolInProgressInput?: unknown;
     onRegenerate?: (messageId: string) => void;
     isSpeaking?: boolean;
     isLoadingVoice?: boolean;
     onToggleSpeak?: (id: string, text: string) => void;
   }) => {
   const processedContent = useMemo(() => preprocessMarkdown(msg.content), [msg.content]);
-  const webSources = useMemo(() => collectUniqueSources(msg.toolResults), [msg.toolResults]);
 
   return (
     <div className="message-enter group relative">
@@ -448,16 +439,21 @@ export const MessageRow = memo((
       ) : (
         /* ── ASSISTANT MESSAGE ── */
         <div className="flex flex-col mb-4">
-          {(msg.content || streamingThinking || msg.thinking || toolInProgress || (msg.toolResults && msg.toolResults.length > 0)) && (
+          {(msg.content || streamingThinking || msg.thinking || (msg.toolResults && msg.toolResults.length > 0)) && (
             <div className="flex flex-col">
               <div className="flex-1 min-w-0">
-                {/* Inline tool call timeline stays visible outside ThinkingBlock with zero popup card styling */}
-                {(toolInProgress || (msg.toolResults && msg.toolResults.length > 0)) && (
-                  <ToolResultTimeline
-                    toolResults={msg.toolResults}
-                    activeTool={toolInProgress}
-                    activeToolInput={toolInProgressInput}
-                  />
+                {/* Render tool result cards outside ThinkingBlock so they stay visible after thinking collapses */}
+                {msg.toolResults && msg.toolResults.length > 0 && (
+                  <div className="mb-2 space-y-1">
+                    {msg.toolResults.map((tr, i) => (
+                      <ToolResultCard
+                        key={`${msg.id}-tr-${i}`}
+                        toolName={tr.toolName}
+                        result={typeof tr.result === "string" ? tr.result : JSON.stringify(tr.result)}
+                        input={tr.input}
+                      />
+                    ))}
+                  </div>
                 )}
                 {(msg.content || streamingThinking || msg.thinking) && (
                   <div className="py-1 transition-colors duration-300">
@@ -479,9 +475,6 @@ export const MessageRow = memo((
                       </ReactMarkdown>
                     </div>
                   </div>
-                )}
-                {msg.content && webSources.length > 0 && (
-                  <SourcesFooterPill sources={webSources} />
                 )}
               </div>
             </div>
@@ -603,8 +596,6 @@ export const MessageRow = memo((
     prevProps.isSpeaking === nextProps.isSpeaking &&
     prevProps.isLoadingVoice === nextProps.isLoadingVoice &&
     prevProps.streamingThinking === nextProps.streamingThinking &&
-    prevProps.toolInProgress === nextProps.toolInProgress &&
-    prevProps.toolInProgressInput === nextProps.toolInProgressInput &&
     prevProps.msg.stopped === nextProps.msg.stopped &&
     prevProps.msg.error === nextProps.msg.error &&
     prevProps.msg.retryable === nextProps.msg.retryable &&

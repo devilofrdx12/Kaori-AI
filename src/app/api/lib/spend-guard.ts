@@ -57,9 +57,8 @@ export async function checkSpend(
 }
 
 /**
- * Atomically reserves budget (including UTC day rollover) in a single DB
- * round trip before a provider call. Prevents concurrent streams from all
- * passing a read-then-write spend check and exceeding the cap.
+ * Atomically reserves budget before a provider call. This prevents concurrent
+ * streams from all passing a read-then-write spend check and exceeding the cap.
  */
 export async function reserveSpend(userId: string, estimatedCostUsd: number, isPro = false): Promise<void> {
   if (!Number.isFinite(estimatedCostUsd) || estimatedCostUsd <= 0) return;
@@ -68,19 +67,18 @@ export async function reserveSpend(userId: string, estimatedCostUsd: number, isP
   const today = startOfCurrentUtcDay();
   const limit = isPro ? DAILY_PRO_LIMIT : DAILY_LIMIT;
 
+  await db.execute({
+    sql: `UPDATE users
+          SET daily_spend_usd = 0, spend_reset_date = ?
+          WHERE id = ? AND spend_reset_date < ?`,
+    args: [today, userId, today],
+  });
+
   const result = await db.execute({
     sql: `UPDATE users
-          SET daily_spend_usd = CASE
-                WHEN spend_reset_date < ? THEN ?
-                ELSE daily_spend_usd + ?
-              END,
-              spend_reset_date = CASE
-                WHEN spend_reset_date < ? THEN ?
-                ELSE spend_reset_date
-              END
-          WHERE id = ?
-            AND (CASE WHEN spend_reset_date < ? THEN 0 ELSE daily_spend_usd END) + ? <= ?`,
-    args: [today, estimatedCostUsd, estimatedCostUsd, today, today, userId, today, estimatedCostUsd, limit],
+          SET daily_spend_usd = daily_spend_usd + ?
+          WHERE id = ? AND daily_spend_usd + ? <= ?`,
+    args: [estimatedCostUsd, userId, estimatedCostUsd, limit],
   });
 
   if (result.rowsAffected !== 1) {

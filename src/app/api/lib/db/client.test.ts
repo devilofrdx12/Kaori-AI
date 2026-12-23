@@ -70,31 +70,6 @@ test("executeReadWithRetry retries once on transient fetch failed (nested cause)
   assert.deepEqual(res.rows, [[1]]);
 });
 
-test("executeReadWithRetry resets client on Turso HTTP 502/503/504 to clear stale pinned baseUrl", async () => {
-  for (const status of [502, 503, 504]) {
-    let attempts = 0;
-    let resets = 0;
-    const res = await executeReadWithRetry("SELECT id FROM users WHERE id = ?", ["u1"], {
-      retryDelayMs: 0,
-      resetClient: () => {
-        resets += 1;
-      },
-      getClient: async () => ({
-        execute: async () => {
-          attempts += 1;
-          if (attempts === 1) {
-            throw new Error(`HTTP error! status: ${status}`);
-          }
-          return okResult([["u1"]]);
-        },
-      }),
-    });
-    assert.equal(attempts, 2, `Expected 1 retry for HTTP ${status}`);
-    assert.equal(resets, 1, `Expected singleton reset for HTTP ${status}`);
-    assert.deepEqual(res.rows, [["u1"]]);
-  }
-});
-
 test("executeReadWithRetry does not retry non-transient SQL errors and caps retries at 1", async () => {
   let sqlAttempts = 0;
   await assert.rejects(

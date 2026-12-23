@@ -1,10 +1,11 @@
-import { after, NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser, requireAjax } from "../lib/auth-utils";
 import {
   findConversation,
   deleteMessagesFrom,
-  getDb,
   insertMessage,
+  touchConversation,
+  insertMessageAttachment,
 } from "../lib/db";
 import {
   KaoriContentBlock,
@@ -124,13 +125,8 @@ export async function POST(req: NextRequest) {
       return createTextStreamResponse(buildQuartzwallBlockReply(inputScan));
     }
 
-    // ── Rate limiting + ownership check in parallel (still returns 429 before 404, zero writes before both pass) ──
-    const isHeavyMode = featureMode === "council" || featureMode === "deep";
-    const [rateCheck, heavyRateCheck, conv] = await Promise.all([
-      checkChatRateLimit(user.id, user.is_pro),
-      isHeavyMode ? checkHeavyChatRateLimit(user.id, user.is_pro) : Promise.resolve(null),
-      findConversation(chatId, user.id),
-    ]);
+    // ── Chat rate limiting ──
+    const rateCheck = await checkChatRateLimit(user.id, user.is_pro);
     if (!rateCheck.allowed) {
       return new Response(
         JSON.stringify({
@@ -140,15 +136,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (heavyRateCheck && !heavyRateCheck.allowed) {
-      return new Response(
-        JSON.stringify({
-          error: `Heavy feature limit reached. Try again in ${heavyRateCheck.retryAfterSec}s.`,
-        }),
-        { status: 429, headers: { "Content-Type": "application/json" } }
-      );
+    if (featureMode === "council" || featureMode === "deep") {
+      const heavyRateCheck = await checkHeavyChatRateLimit(user.id, user.is_pro);
+      if (!heavyRateCheck.allowed) {
+        return new Response(
+          JSON.stringify({
+            error: `Heavy feature limit reached. Try again in ${heavyRateCheck.retryAfterSec}s.`,
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        );
+      }
     }
 
+    // ── Ownership check ──
+    const conv = await findConversation(chatId, user.id);
     if (!conv || conv.user_id !== user.id) {
       return new Response(JSON.stringify({ error: "Chat not found" }), {
         status: 404,
@@ -156,45 +157,33 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // ── Save user message + attachments + touch conversation atomically in ONE round trip ──
+    // ── Save user message (idempotent across edits and network reconnect retries) ──
     const userMsgId = editMessageId || clientMessageId || uuid();
     if (editMessageId || clientMessageId) {
       await deleteMessagesFrom(chatId, user.id, userMsgId);
     }
-    const writeStatements: Array<{ sql: string; args: (string | number | null)[] }> = [
-      {
-        sql: `INSERT INTO messages (id, conversation_id, role, content, status, tool_use_id)
-              VALUES (?, ?, ?, ?, ?, ?)`,
-        args: [userMsgId, chatId, "user", encryptContent(validatedMessage), "complete", null],
-      },
-    ];
+    await insertMessage({
+      id: userMsgId,
+      conversation_id: chatId,
+      role: "user",
+      content: encryptContent(validatedMessage),
+    });
     for (const file of validatedFiles) {
       if (!file.type.startsWith("image/") && file.type !== "application/pdf") continue;
       const rawData = file.data.includes(",") ? file.data.split(",")[1] : file.data;
       const base64Data = rawData.replace(/\s/g, "");
-      writeStatements.push({
-        sql: `INSERT INTO message_attachments
-                (id, user_id, conversation_id, message_id, filename, mime_type, detail, encrypted_data, byte_size)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          uuid(),
-          user.id,
-          chatId,
-          userMsgId,
-          file.name,
-          file.type,
-          file.detail,
-          encryptContent(base64Data),
-          Math.floor((base64Data.length * 3) / 4),
-        ],
+      await insertMessageAttachment({
+        id: uuid(),
+        user_id: user.id,
+        conversation_id: chatId,
+        message_id: userMsgId,
+        filename: file.name,
+        mime_type: file.type,
+        detail: file.detail,
+        base64_data: base64Data,
       });
     }
-    writeStatements.push({
-      sql: "UPDATE conversations SET updated_at = unixepoch() WHERE id = ? AND user_id = ?",
-      args: [chatId, user.id],
-    });
-    const db = await getDb();
-    await db.batch(writeStatements, "write");
+    await touchConversation(chatId, user.id);
 
     // Never intercept messages carrying attached files (images/PDFs) as text-only memory commands.
     const memoryCommandReply = validatedFiles.length === 0
@@ -241,34 +230,6 @@ export async function POST(req: NextRequest) {
 
 
     // ── Create streaming response ──
-    let streamCompletedSuccessfully = false;
-    let finalizePendingSpend: (() => Promise<void>) | null = null;
-    let resolveStreamSettled: () => void = () => {};
-    const streamSettled = new Promise<void>((resolve) => {
-      resolveStreamSettled = resolve;
-    });
-    const runMemorySuggestion = () =>
-      suggestMemoriesFromMessage({
-        userId: user.id,
-        conversationId: chatId,
-        projectId: conv.project_id,
-        message: validatedMessage,
-      }).catch((error) => logger.warn({ error, userId: user.id }, "Memory suggestion failed"));
-    let scheduledWithAfter = false;
-    try {
-      after(async () => {
-        await streamSettled;
-        if (!streamCompletedSuccessfully) return;
-        await Promise.all([
-          finalizePendingSpend ? finalizePendingSpend() : Promise.resolve(),
-          runMemorySuggestion(),
-        ]);
-      });
-      scheduledWithAfter = true;
-    } catch {
-      // Non-request contexts (e.g. direct unit test invocation) fall back below.
-    }
-
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
       async start(controller) {
@@ -458,7 +419,6 @@ export async function POST(req: NextRequest) {
                 baseUrl: trustedAppOrigin,
                 cookieHeader: req.headers.get("cookie") || undefined,
                 activeModel,
-                signal: req.signal,
                 emitEvent: (payload) => controller.enqueue(encodeSseEvent(encoder, payload)),
                 onUsageDelta: (delta) => {
                   totalOutputChars += delta.outputCharsDelta;
@@ -505,45 +465,41 @@ export async function POST(req: NextRequest) {
             }
           }
 
-          // ── Spend tracking: refund the flat reserve and record actual cost + usage in ONE batch ──
+          // ── Spend tracking: refund the flat reserve and record actual cost ──
           if (spendReserved) {
             totalOutputChars += fullAssistantContent.length;
-            finalizePendingSpend = () =>
-              finalizeChatSpend({
-                userId: user.id,
-                isPro: Boolean(user.is_pro),
-                chatId,
-                featureMode,
-                activeModel,
-                requestReserveUsd,
-                councilEstimatedCostUsd,
-                fullAssistantContent,
-                roundThinking,
-                totalOutputChars,
-                totalThinkingChars,
-                systemPromptLength: systemPrompt.length,
-                currentMessages,
-                toolRounds,
-                providerCallCount,
-                toolCount: requestTools.length,
-              });
+            await finalizeChatSpend({
+              userId: user.id,
+              isPro: Boolean(user.is_pro),
+              chatId,
+              featureMode,
+              activeModel,
+              requestReserveUsd,
+              councilEstimatedCostUsd,
+              fullAssistantContent,
+              roundThinking,
+              totalOutputChars,
+              totalThinkingChars,
+              systemPromptLength: systemPrompt.length,
+              currentMessages,
+              toolRounds,
+              providerCallCount,
+              toolCount: requestTools.length,
+            });
           }
 
-          // Flush `done` immediately on Next.js requests; `after()` runs spend finalization
-          // and memory extraction concurrently once the response finishes.
-          streamCompletedSuccessfully = true;
-          resolveStreamSettled();
-          if (!scheduledWithAfter) {
-            if (finalizePendingSpend) {
-              await finalizePendingSpend();
-            }
-            void runMemorySuggestion();
-          }
+          // Candidate extraction is intentionally non-blocking for correctness:
+          // failure never changes or rolls back the delivered chat response.
+          void suggestMemoriesFromMessage({
+            userId: user.id,
+            conversationId: chatId,
+            projectId: conv.project_id,
+            message: validatedMessage,
+          }).catch((error) => logger.warn({ error, userId: user.id }, "Memory suggestion failed"));
 
           controller.enqueue(encodeSseEvent(encoder, { type: "done" }));
           controller.close();
         } catch (err: unknown) {
-          resolveStreamSettled();
           if (spendReserved) {
             await settleChatSpendOnError({
               userId: user.id,

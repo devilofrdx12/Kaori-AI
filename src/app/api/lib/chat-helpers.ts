@@ -525,66 +525,6 @@ export function prepareValidatedToolInput(
 }
 
 /**
- * Returns only small, safe UI-display fields from a tool input object so SSE
- * payloads and GET /api/chats/[id] responses never leak large document bodies
- * or unexpected fields.
- */
-export function pickSafeToolDisplayInput(
-  toolName: string,
-  rawInput: unknown
-): Record<string, unknown> | undefined {
-  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
-    return undefined;
-  }
-  const input = rawInput as Record<string, unknown>;
-  const safe: Record<string, unknown> = {};
-  const copyText = (key: string, maxLen = 200) => {
-    const val = input[key];
-    if (typeof val === "string") {
-      const trimmed = val.trim();
-      if (trimmed) safe[key] = trimmed.slice(0, maxLen);
-    }
-  };
-
-  if (toolName === "web_search") {
-    copyText("query", 200);
-    if (Array.isArray(input.queries)) {
-      const queries = input.queries
-        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-        .slice(0, 3)
-        .map((item) => item.trim().slice(0, 140));
-      if (queries.length > 0) safe.queries = queries;
-    }
-  } else if (toolName === "web_fetch") {
-    if (typeof input.url === "string") {
-      const trimmed = input.url.trim();
-      try {
-        const parsed = new URL(trimmed);
-        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-          safe.url = parsed.toString().slice(0, 500);
-        }
-      } catch {
-        // Ignore invalid URLs in UI metadata
-      }
-    }
-  } else if (toolName === "create_document") {
-    copyText("filename", 160);
-    copyText("title", 160);
-    copyText("format", 16);
-  } else if (toolName === "play_spotify") {
-    copyText("songName", 160);
-  } else if (toolName === "open_youtube") {
-    copyText("videoName", 160);
-  } else if (toolName === "open_application") {
-    copyText("appName", 80);
-  } else if (toolName === "analyze_pdf_visuals") {
-    copyText("query", 200);
-  }
-
-  return Object.keys(safe).length > 0 ? safe : undefined;
-}
-
-/**
  * Selects the Gemini native vision model for PDF visual analysis, honoring the user's
  * selected Gemini vision model (such as `gemini-4-hydrogen`) when supported.
  */

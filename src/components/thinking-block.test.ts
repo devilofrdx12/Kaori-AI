@@ -4,11 +4,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageRow, ThinkingBlock } from "./message-row";
 import ThinkingIndicator from "./thinking-indicator";
-import ToolResultCard, {
-  SourcesFooterPill,
-  ToolResultTimeline,
-  collectUniqueSources,
-} from "./tool-result-card";
+import ToolResultCard from "./tool-result-card";
 import { ChatMessage, ToolResultData } from "./types";
 
 test("word count calculation logic", () => {
@@ -295,47 +291,4 @@ test("ThinkingIndicator displays tool-specific labels", () => {
     React.createElement(ThinkingIndicator, { toolName: "play_spotify" })
   );
   assert.ok(spotifyHtml.includes("Searching Spotify…"));
-});
-
-test("Quiet inline tool UI renders borderless timeline, keeps document downloads visible, and avoids external favicons", () => {
-  const runningHtml = renderToStaticMarkup(
-    React.createElement(ToolResultTimeline, {
-      activeTool: "web_search",
-      activeToolInput: { query: "Next.js 16 features" },
-    })
-  );
-  assert.ok(runningHtml.includes("inline-tool-shimmer"));
-  assert.ok(runningHtml.includes("Next.js 16 features"));
-  assert.equal(runningHtml.includes("tool-card"), false);
-
-  const groupedTools: ToolResultData[] = [
-    {
-      toolName: "web_search",
-      input: { query: "Next.js 16 features" },
-      result: "── SOURCE 1 ──\nTitle: Next.js Blog\nURL: https://nextjs.org/blog\nEvidence: Notes\n── END SOURCE 1 ──",
-    },
-    {
-      toolName: "create_document",
-      input: { filename: "summary.md", format: "md" },
-      result: "Document created successfully! Download it here: [summary.md](/api/download/doc-99)",
-    },
-  ];
-  const timelineHtml = renderToStaticMarkup(
-    React.createElement(ToolResultTimeline, { toolResults: groupedTools })
-  );
-  assert.ok(timelineHtml.includes("Worked through 2 steps"));
-  assert.ok(timelineHtml.includes("1 source"));
-  assert.ok(timelineHtml.includes("<button") && timelineHtml.includes("summary.md"), "Document download must stay one-click visible while collapsed");
-  assert.equal(timelineHtml.includes("tool-card"), false);
-
-  const sources = collectUniqueSources(groupedTools);
-  const pillHtml = renderToStaticMarkup(React.createElement(SourcesFooterPill, { sources }));
-  assert.ok(pillHtml.includes("1 source"));
-  assert.equal(/google\.com\/s2\/favicons|favicon\.ico/i.test(pillHtml), false);
-
-  // Non-string tool result values must never throw
-  const nonStringHtml = renderToStaticMarkup(
-    React.createElement(ToolResultCard, { toolName: "custom_tool", result: { ok: true, count: 3 } })
-  );
-  assert.ok(nonStringHtml.includes("custom_tool"));
 });
