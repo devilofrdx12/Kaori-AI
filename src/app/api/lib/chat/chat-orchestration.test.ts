@@ -14,6 +14,24 @@ const CHAT_ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_CHAT_ID = "22222222-2222-4222-8222-222222222222";
 const USER_ID = "user-chat-test-1";
 
+function hasHttpsHost(rawUrl: string, expectedHost: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "https:" && parsed.hostname === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+function isLocalPath(rawUrl: string, expectedPath: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname === "localhost" && parsed.pathname === expectedPath;
+  } catch {
+    return false;
+  }
+}
+
 function ensureTestEnv() {
   process.env.JWT_SECRET = process.env.JWT_SECRET && process.env.JWT_SECRET.length >= 32
     ? process.env.JWT_SECRET
@@ -332,7 +350,7 @@ async function withChatHarness<T>(
     const bodyText = typeof init?.body === "string" ? init.body : undefined;
     externalCalls.push({ url: urlStr, body: bodyText });
 
-    if (urlStr.includes("embedContent")) {
+    if (hasHttpsHost(urlStr, "generativelanguage.googleapis.com") && urlStr.endsWith(":embedContent")) {
       return new Response(JSON.stringify({ error: "disabled in unit test" }), { status: 404 });
     }
 
@@ -460,7 +478,7 @@ test("POST /api/chat streams memory_context, thinking_delta, text, done and sett
         { id: "mem-1", content: "User prefers TypeScript", category: "preference", scope: "global", importance: 0.9, confidence: 1 },
       ],
       onExternalFetch: (url) => {
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           return makeOpenAiSseResponse([
             { choices: [{ delta: { reasoning_content: "Thinking step." } }] },
             { choices: [{ delta: { content: "Hello from Gemini!" } }] },
@@ -500,7 +518,7 @@ test("POST /api/chat runs native web_search tool loop, sanitizes indirect inject
   await withChatHarness(
     {
       onExternalFetch: (url) => {
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           providerRound += 1;
           if (providerRound === 1) {
             return makeOpenAiSseResponse([
@@ -523,7 +541,7 @@ test("POST /api/chat runs native web_search tool loop, sanitizes indirect inject
             { choices: [{ delta: {}, finish_reason: "stop" }] },
           ]);
         }
-        if (url.includes("/api/tools/web-search")) {
+        if (isLocalPath(url, "/api/tools/web-search")) {
           return new Response(JSON.stringify({
             topic: "general",
             results: [{
@@ -563,7 +581,7 @@ test("POST /api/chat parses XML tool calls while suppressing raw XML tags from S
   await withChatHarness(
     {
       onExternalFetch: (url) => {
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           providerRound += 1;
           if (providerRound === 1) {
             return makeOpenAiSseResponse([
@@ -576,7 +594,7 @@ test("POST /api/chat parses XML tool calls while suppressing raw XML tags from S
             { choices: [{ delta: {}, finish_reason: "stop" }] },
           ]);
         }
-        if (url.includes("/api/tools/web-search")) {
+        if (isLocalPath(url, "/api/tools/web-search")) {
           return new Response(JSON.stringify({
             topic: "general",
             results: [{ title: "XML", url: "https://example.com", snippet: "Clean result." }],
@@ -605,7 +623,7 @@ test("POST /api/chat emits Action Passport action_proposal for open_application 
   await withChatHarness(
     {
       onExternalFetch: (url) => {
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           providerRound += 1;
           if (providerRound === 1) {
             return makeOpenAiSseResponse([
@@ -660,7 +678,7 @@ test("POST /api/chat emits Action Passport action_proposal for open_application 
   await withChatHarness(
     {
       onExternalFetch: (url) => {
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           docRound += 1;
           if (docRound === 1) {
             return makeOpenAiSseResponse([
@@ -713,13 +731,13 @@ test("POST /api/chat runs Model Council phases and falls back when synthesis mod
   await withChatHarness(
     {
       onExternalFetch: (url) => {
-        if (url.includes("api.groq.com")) {
+        if (hasHttpsHost(url, "api.groq.com")) {
           return makeOpenAiSseResponse([
             { choices: [{ delta: { content: "Refined user prompt" } }] },
             { choices: [{ delta: {}, finish_reason: "stop" }] },
           ]);
         }
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           geminiCalls += 1;
           if (geminiCalls === 1) {
             return makeOpenAiSseResponse([
@@ -735,7 +753,7 @@ test("POST /api/chat runs Model Council phases and falls back when synthesis mod
           }
           return new Response(JSON.stringify({ error: { message: "503 Service Unavailable" } }), { status: 503 });
         }
-        if (url.includes("integrate.api.nvidia.com")) {
+        if (hasHttpsHost(url, "integrate.api.nvidia.com")) {
           return makeOpenAiSseResponse([
             { choices: [{ delta: { content: "Nemotron response." } }] },
             { choices: [{ delta: {}, finish_reason: "stop" }] },
@@ -764,7 +782,7 @@ test("POST /api/chat settles full reserve on pre-output error and persists assis
   await withChatHarness(
     {
       onExternalFetch: (url) => {
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           return new Response(JSON.stringify({ error: { message: "Upstream boom" } }), { status: 500 });
         }
         return null;
@@ -795,7 +813,7 @@ test("POST /api/chat settles full reserve on pre-output error and persists assis
         return null;
       },
       onExternalFetch: (url) => {
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           return makeOpenAiSseResponse([
             { choices: [{ delta: { content: "Committed despite lost ack." } }] },
             { choices: [{ delta: {}, finish_reason: "stop" }] },
@@ -823,7 +841,7 @@ test("POST /api/chat settles partial spend (refund < reserve) when error happens
   await withChatHarness(
     {
       onExternalFetch: (url) => {
-        if (url.includes("generativelanguage.googleapis.com")) {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
           providerRound += 1;
           if (providerRound === 1) {
             return makeOpenAiSseResponse([
@@ -844,7 +862,7 @@ test("POST /api/chat settles partial spend (refund < reserve) when error happens
           }
           return new Response(JSON.stringify({ error: { message: "503 Service Unavailable" } }), { status: 503 });
         }
-        if (url.includes("/api/tools/web-search")) {
+        if (isLocalPath(url, "/api/tools/web-search")) {
           return new Response(JSON.stringify({
             topic: "general",
             results: [{ title: "Partial", url: "https://example.com", snippet: "Result body." }],
