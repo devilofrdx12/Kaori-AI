@@ -2,9 +2,11 @@ import { v4 as uuid } from "uuid";
 import { computePartialSpendSettlement } from "../chat-helpers";
 import type { KaoriContentBlock, KaoriMessage } from "../core-types";
 import { encryptContent } from "../crypto";
-import { insertMessage, recordUsageEvent } from "../db";
+import { getDb, insertMessage } from "../db";
 import { logger } from "../logger";
 import {
+  DAILY_LIMIT,
+  DAILY_PRO_LIMIT,
   estimateChatCostUsd,
   recordSpend,
   refundChatSpend,
@@ -129,34 +131,61 @@ export async function finalizeChatSpend({
   toolCount: number;
 }): Promise<void> {
   try {
-    // Refund the reserved amount first.
-    await refundChatSpend(userId, isPro, requestReserveUsd);
-    // Record estimated actual cost based on model and combined output + thinking length.
+    const db = await getDb();
+    const limit = isPro ? DAILY_PRO_LIMIT : DAILY_LIMIT;
+    const refundUsd = Number.isFinite(requestReserveUsd) && requestReserveUsd > 0
+      ? Math.min(requestReserveUsd, limit)
+      : 0;
     const estimatedCost = featureMode === "council"
       ? councilEstimatedCostUsd + estimateChatCostUsd(
           activeModel,
           fullAssistantContent.length + roundThinking.length
         )
       : estimateChatCostUsd(activeModel, totalOutputChars + totalThinkingChars);
-    await recordSpend(userId, estimatedCost);
-    await recordUsageEvent({
-      userId,
-      conversationId: chatId,
-      kind: "chat",
-      provider: activeModel.startsWith("gemini-")
-        ? "google"
-        : activeModel.startsWith("nvidia/") || activeModel.startsWith("deepseek")
-          ? "nvidia"
-          : "groq",
-      model: activeModel,
-      inputChars: systemPromptLength + JSON.stringify(currentMessages).length,
-      outputChars: totalOutputChars,
-      reasoningChars: totalThinkingChars,
-      toolRounds,
-      providerCalls: providerCallCount,
-      estimatedCostUsd: estimatedCost,
-      metadata: { featureMode, toolCount, estimated: true },
+
+    // Refund reserve, record actual estimated cost, and insert usage telemetry in ONE round trip.
+    const statements: Array<{ sql: string; args: (string | number | null)[] }> = [];
+    if (refundUsd > 0) {
+      statements.push({
+        sql: `UPDATE users
+              SET daily_spend_usd = MAX(0, daily_spend_usd - ?)
+              WHERE id = ?`,
+        args: [refundUsd, userId],
+      });
+    }
+    if (Number.isFinite(estimatedCost) && estimatedCost > 0) {
+      statements.push({
+        sql: "UPDATE users SET daily_spend_usd = daily_spend_usd + ? WHERE id = ?",
+        args: [estimatedCost, userId],
+      });
+    }
+    statements.push({
+      sql: `INSERT INTO usage_events (
+        id, user_id, conversation_id, kind, provider, model, input_chars,
+        output_chars, reasoning_chars, tool_rounds, provider_calls,
+        estimated_cost_usd, metadata_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        uuid(),
+        userId,
+        chatId,
+        "chat",
+        activeModel.startsWith("gemini-")
+          ? "google"
+          : activeModel.startsWith("nvidia/") || activeModel.startsWith("deepseek")
+            ? "nvidia"
+            : "groq",
+        activeModel,
+        systemPromptLength + JSON.stringify(currentMessages).length,
+        totalOutputChars,
+        totalThinkingChars,
+        toolRounds,
+        providerCallCount,
+        estimatedCost,
+        JSON.stringify({ featureMode, toolCount, estimated: true }),
+      ],
     });
+    await db.batch(statements, "write");
   } catch (spendErr) {
     logger.warn(
       { error: spendErr, userId },

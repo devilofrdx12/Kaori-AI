@@ -11,6 +11,8 @@ import { resetDbClient } from "../db/client";
 import { consumeProviderStream } from "./provider-stream";
 import { executeToolCall } from "./tool-executor";
 import { pickSafeToolDisplayInput } from "../chat-helpers";
+import { reserveSpend } from "../spend-guard";
+import { resetEmbeddingNegativeCache, retrieveRelevantMemories } from "../memory/service";
 
 const REPO_ROOT = path.resolve(process.cwd());
 const CHAT_ID = "11111111-1111-4111-8111-111111111111";
@@ -174,12 +176,225 @@ async function withChatHarness<T>(
   const externalCalls: Array<{ url: string; body?: string }> = [];
   const insertAttempts = new Map<string, number>();
 
+  type MockQueryResult = {
+    cols: Array<{ name: string; decltype?: string }>;
+    rows: Array<Array<{ type: string; value?: string | null }>>;
+    affected: number;
+    override?: Response;
+  };
+
+  const execMockSql = (sql: string, args: unknown[]): MockQueryResult => {
+    const trimmed = sql.trim();
+    if (/^(BEGIN|COMMIT|ROLLBACK)\b/i.test(trimmed)) {
+      return { cols: [], rows: [], affected: 0 };
+    }
+    sqlLog.push({ sql, args });
+
+    if (/FROM users u\s+JOIN refresh_tokens rt ON rt\.id = \? AND rt\.user_id = u\.id/i.test(sql)) {
+      return {
+        cols: [
+          { name: "id", decltype: "TEXT" },
+          { name: "name", decltype: "TEXT" },
+          { name: "email", decltype: "TEXT" },
+          { name: "is_pro", decltype: "INTEGER" },
+          { name: "token_version", decltype: "INTEGER" },
+          { name: "session_user_id", decltype: "TEXT" },
+          { name: "session_expires_at", decltype: "INTEGER" },
+        ],
+        rows: [[
+          { type: "text", value: USER_ID },
+          { type: "text", value: "Chat User" },
+          { type: "text", value: "chat@example.com" },
+          { type: "integer", value: "0" },
+          { type: "integer", value: "0" },
+          { type: "text", value: USER_ID },
+          { type: "integer", value: String(Math.floor(Date.now() / 1000) + 3600) },
+        ]],
+        affected: 0,
+      };
+    }
+
+    if (/INSERT INTO rate_limits/i.test(sql)) {
+      return {
+        cols: [
+          { name: "count", decltype: "INTEGER" },
+          { name: "window_start", decltype: "INTEGER" },
+        ],
+        rows: [[
+          { type: "integer", value: options.rateLimited ? "999" : "1" },
+          { type: "integer", value: String(Math.floor(Date.now() / 1000)) },
+        ]],
+        affected: 1,
+      };
+    }
+
+    if (/FROM conversations WHERE id = \? AND user_id = \?/i.test(sql)) {
+      if (args[0] === CHAT_ID && args[1] === USER_ID) {
+        return {
+          cols: [
+            { name: "id" },
+            { name: "user_id" },
+            { name: "title" },
+            { name: "project_id" },
+            { name: "created_at" },
+            { name: "updated_at" },
+          ],
+          rows: [[
+            { type: "text", value: CHAT_ID },
+            { type: "text", value: USER_ID },
+            { type: "text", value: "Test Chat" },
+            { type: "null", value: null },
+            { type: "integer", value: "1700000000" },
+            { type: "integer", value: "1700000000" },
+          ]],
+          affected: 0,
+        };
+      }
+      return { cols: [{ name: "id" }], rows: [], affected: 0 };
+    }
+
+    if (/^INSERT INTO messages/i.test(trimmed)) {
+      const msg: StoredMsg = {
+        id: String(args[0]),
+        conversation_id: String(args[1]),
+        role: String(args[2]),
+        content: String(args[3]),
+        tool_use_id: args[5] === null || args[5] === undefined ? null : String(args[5]),
+        created_at: 1700000000 + storedMessages.length,
+      };
+      const attempt = (insertAttempts.get(msg.id) ?? 0) + 1;
+      insertAttempts.set(msg.id, attempt);
+      if (options.onInsertMessage) {
+        const override = options.onInsertMessage(msg, attempt);
+        if (override) return { cols: [], rows: [], affected: 0, override };
+      }
+      storedMessages.push(msg);
+      return { cols: [], rows: [], affected: 1 };
+    }
+
+    if (/FROM messages[\s\S]*WHERE conversation_id = \?/i.test(sql)) {
+      return {
+        cols: [
+          { name: "id" },
+          { name: "conversation_id" },
+          { name: "role" },
+          { name: "content" },
+          { name: "tool_use_id" },
+          { name: "created_at" },
+        ],
+        rows: storedMessages.map((m) => [
+          { type: "text", value: m.id },
+          { type: "text", value: m.conversation_id },
+          { type: "text", value: m.role },
+          { type: "text", value: m.content },
+          m.tool_use_id === null ? { type: "null", value: null } : { type: "text", value: m.tool_use_id },
+          { type: "integer", value: String(m.created_at) },
+        ]),
+        affected: 0,
+      };
+    }
+
+    if (/FROM memory_settings/i.test(sql)) {
+      return {
+        cols: [{ name: "enabled" }, { name: "read_enabled" }, { name: "suggestions_enabled" }, { name: "auto_save_preferences" }],
+        rows: [[
+          { type: "integer", value: "1" },
+          { type: "integer", value: "1" },
+          { type: "integer", value: "1" },
+          { type: "integer", value: "0" },
+        ]],
+        affected: 0,
+      };
+    }
+
+    if (/SELECT \* FROM user_memories/i.test(sql)) {
+      const mems = options.memories ?? [];
+      return {
+        cols: [
+          { name: "id" },
+          { name: "user_id" },
+          { name: "content" },
+          { name: "tags" },
+          { name: "category" },
+          { name: "scope" },
+          { name: "status" },
+          { name: "project_id" },
+          { name: "embedding" },
+          { name: "importance" },
+          { name: "confidence" },
+          { name: "updated_at" },
+        ],
+        rows: mems.map((m) => [
+          { type: "text", value: m.id },
+          { type: "text", value: USER_ID },
+          { type: "text", value: encryptContent(m.content) },
+          { type: "text", value: "[]" },
+          { type: "text", value: m.category },
+          { type: "text", value: m.scope },
+          { type: "text", value: "approved" },
+          { type: "null", value: null },
+          { type: "null", value: null },
+          { type: "real", value: String(m.importance) },
+          { type: "real", value: String(m.confidence) },
+          { type: "integer", value: "1700000000" },
+        ]),
+        affected: 0,
+      };
+    }
+
+    if (/^UPDATE users[\s\S]*daily_spend_usd/i.test(trimmed)) {
+      return { cols: [], rows: [], affected: 1 };
+    }
+
+    if (/^(UPDATE|INSERT|DELETE)/i.test(trimmed)) {
+      return { cols: [], rows: [], affected: 1 };
+    }
+
+    return { cols: [], rows: [], affected: 0 };
+  };
+
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 
     if (urlStr.startsWith("http://turso-chat.test.local/v3/pipeline")) {
+      const payload = JSON.parse(String(init?.body || "{}")) as {
+        requests?: Array<{
+          type?: string;
+          batch?: { steps?: Array<{ stmt?: { sql?: string; args?: Array<{ type?: string; value?: unknown }> } }> };
+        }>;
+      };
+      const results = (payload.requests || []).map((r) => {
+        if (r.type === "batch") {
+          const steps = r.batch?.steps || [];
+          const stepResults: Array<unknown> = [];
+          const stepErrors: Array<unknown> = [];
+          for (const step of steps) {
+            const sql = step.stmt?.sql || "";
+            const args = (step.stmt?.args || []).map((a) => (a.type === "null" ? null : a.value));
+            const res = execMockSql(sql, args);
+            stepResults.push({
+              cols: res.cols,
+              rows: res.rows,
+              affected_row_count: res.affected,
+              last_insert_rowid: null,
+            });
+            stepErrors.push(null);
+          }
+          return {
+            type: "ok",
+            response: {
+              type: "batch",
+              result: { step_results: stepResults, step_errors: stepErrors },
+            },
+          };
+        }
+        if (r.type === "get_autocommit") {
+          return { type: "ok", response: { type: "get_autocommit", is_autocommit: true } };
+        }
+        return { type: "ok", response: { type: r.type || "sequence" } };
+      });
       return new Response(
-        JSON.stringify({ baton: null, results: [{ type: "ok", response: { type: "sequence" } }] }),
+        JSON.stringify({ baton: null, results }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
     }
@@ -191,163 +406,9 @@ async function withChatHarness<T>(
       const firstStmt = payload.batch?.steps?.[0]?.stmt;
       const sql = firstStmt?.sql || "";
       const args = (firstStmt?.args || []).map((a) => (a.type === "null" ? null : a.value));
-      sqlLog.push({ sql, args });
-
-      if (/FROM users u\s+JOIN refresh_tokens rt ON rt\.id = \? AND rt\.user_id = u\.id/i.test(sql)) {
-        return tursoCursorResponse(
-          [
-            { name: "id", decltype: "TEXT" },
-            { name: "name", decltype: "TEXT" },
-            { name: "email", decltype: "TEXT" },
-            { name: "is_pro", decltype: "INTEGER" },
-            { name: "token_version", decltype: "INTEGER" },
-            { name: "session_user_id", decltype: "TEXT" },
-            { name: "session_expires_at", decltype: "INTEGER" },
-          ],
-          [[
-            { type: "text", value: USER_ID },
-            { type: "text", value: "Chat User" },
-            { type: "text", value: "chat@example.com" },
-            { type: "integer", value: "0" },
-            { type: "integer", value: "0" },
-            { type: "text", value: USER_ID },
-            { type: "integer", value: String(Math.floor(Date.now() / 1000) + 3600) },
-          ]]
-        );
-      }
-
-      if (/INSERT INTO rate_limits/i.test(sql)) {
-        return tursoCursorResponse(
-          [
-            { name: "count", decltype: "INTEGER" },
-            { name: "window_start", decltype: "INTEGER" },
-          ],
-          [[
-            { type: "integer", value: options.rateLimited ? "999" : "1" },
-            { type: "integer", value: String(Math.floor(Date.now() / 1000)) },
-          ]]
-        );
-      }
-
-      if (/FROM conversations WHERE id = \? AND user_id = \?/i.test(sql)) {
-        if (args[0] === CHAT_ID && args[1] === USER_ID) {
-          return tursoCursorResponse(
-            [
-              { name: "id" },
-              { name: "user_id" },
-              { name: "title" },
-              { name: "project_id" },
-              { name: "created_at" },
-              { name: "updated_at" },
-            ],
-            [[
-              { type: "text", value: CHAT_ID },
-              { type: "text", value: USER_ID },
-              { type: "text", value: "Test Chat" },
-              { type: "null", value: null },
-              { type: "integer", value: "1700000000" },
-              { type: "integer", value: "1700000000" },
-            ]]
-          );
-        }
-        return tursoCursorResponse([{ name: "id" }], []);
-      }
-
-      if (/^INSERT INTO messages/i.test(sql.trim())) {
-        const msg: StoredMsg = {
-          id: String(args[0]),
-          conversation_id: String(args[1]),
-          role: String(args[2]),
-          content: String(args[3]),
-          tool_use_id: args[5] === null || args[5] === undefined ? null : String(args[5]),
-          created_at: 1700000000 + storedMessages.length,
-        };
-        const attempt = (insertAttempts.get(msg.id) ?? 0) + 1;
-        insertAttempts.set(msg.id, attempt);
-        if (options.onInsertMessage) {
-          const override = options.onInsertMessage(msg, attempt);
-          if (override) return override;
-        }
-        storedMessages.push(msg);
-        return tursoCursorResponse([], [], 1);
-      }
-
-      if (/FROM messages[\s\S]*WHERE conversation_id = \?/i.test(sql)) {
-        return tursoCursorResponse(
-          [
-            { name: "id" },
-            { name: "conversation_id" },
-            { name: "role" },
-            { name: "content" },
-            { name: "tool_use_id" },
-            { name: "created_at" },
-          ],
-          storedMessages.map((m) => [
-            { type: "text", value: m.id },
-            { type: "text", value: m.conversation_id },
-            { type: "text", value: m.role },
-            { type: "text", value: m.content },
-            m.tool_use_id === null ? { type: "null", value: null } : { type: "text", value: m.tool_use_id },
-            { type: "integer", value: String(m.created_at) },
-          ])
-        );
-      }
-
-      if (/FROM memory_settings/i.test(sql)) {
-        return tursoCursorResponse(
-          [{ name: "enabled" }, { name: "read_enabled" }, { name: "suggestions_enabled" }, { name: "auto_save_preferences" }],
-          [[
-            { type: "integer", value: "1" },
-            { type: "integer", value: "1" },
-            { type: "integer", value: "1" },
-            { type: "integer", value: "0" },
-          ]]
-        );
-      }
-
-      if (/SELECT \* FROM user_memories/i.test(sql)) {
-        const mems = options.memories ?? [];
-        return tursoCursorResponse(
-          [
-            { name: "id" },
-            { name: "user_id" },
-            { name: "content" },
-            { name: "tags" },
-            { name: "category" },
-            { name: "scope" },
-            { name: "status" },
-            { name: "project_id" },
-            { name: "embedding" },
-            { name: "importance" },
-            { name: "confidence" },
-            { name: "updated_at" },
-          ],
-          mems.map((m) => [
-            { type: "text", value: m.id },
-            { type: "text", value: USER_ID },
-            { type: "text", value: encryptContent(m.content) },
-            { type: "text", value: "[]" },
-            { type: "text", value: m.category },
-            { type: "text", value: m.scope },
-            { type: "text", value: "approved" },
-            { type: "null", value: null },
-            { type: "null", value: null },
-            { type: "real", value: String(m.importance) },
-            { type: "real", value: String(m.confidence) },
-            { type: "integer", value: "1700000000" },
-          ])
-        );
-      }
-
-      if (/^UPDATE users[\s\S]*daily_spend_usd = daily_spend_usd \+/i.test(sql.trim())) {
-        return tursoCursorResponse([], [], 1);
-      }
-
-      if (/^(UPDATE|INSERT|DELETE)/i.test(sql.trim())) {
-        return tursoCursorResponse([], [], 1);
-      }
-
-      return tursoCursorResponse([], []);
+      const res = execMockSql(sql, args);
+      if (res.override) return res.override;
+      return tursoCursorResponse(res.cols, res.rows, res.affected);
     }
 
     const bodyText = typeof init?.body === "string" ? init.body : undefined;
@@ -509,7 +570,7 @@ test("POST /api/chat streams memory_context, thinking_delta, text, done and sett
       assert.ok(decrypted.includes("Thinking step."));
       assert.ok(decrypted.includes("Hello from Gemini!"));
 
-      assert.ok(sqlLog.some((s) => /daily_spend_usd = daily_spend_usd \+/i.test(s.sql)));
+      assert.ok(sqlLog.some((s) => /UPDATE users[\s\S]*daily_spend_usd = CASE/i.test(s.sql)));
       assert.ok(sqlLog.some((s) => /daily_spend_usd = MAX\(0, daily_spend_usd -/i.test(s.sql)));
       assert.ok(sqlLog.some((s) => /INSERT INTO usage_events/i.test(s.sql)));
     }
@@ -1015,4 +1076,99 @@ test("executeToolCall honors AbortSignal and surfaces non-ok HTTP status from we
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("POST /api/chat skips embedContent when approved memories have no stored embeddings and batches spend in 1 query", async () => {
+  await withChatHarness(
+    {
+      memories: [
+        { id: "mem-1", content: "User likes concise answers", category: "preference", scope: "global", importance: 0.9, confidence: 1 },
+      ],
+      onExternalFetch: (url) => {
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
+          return makeOpenAiSseResponse([
+            { choices: [{ delta: { content: "Short answer." } }] },
+            { choices: [{ delta: {}, finish_reason: "stop" }] },
+          ]);
+        }
+        return null;
+      },
+    },
+    async ({ makeReq, externalCalls, sqlLog }) => {
+      const resp = await POST(makeReq({
+        chatId: CHAT_ID,
+        message: "Give me a quick answer",
+        model: "gemini-4-hydrogen",
+      }));
+      const events = await readSseEvents(resp);
+      assert.equal(events[events.length - 1].type, "done");
+      assert.equal(
+        externalCalls.some((c) => c.url.endsWith(":embedContent")),
+        false,
+        "Must skip external embedding API call when no approved memory has a stored embedding"
+      );
+      assert.equal(
+        sqlLog.filter((s) => /UPDATE users[\s\S]*spend_reset_date/i.test(s.sql)).length,
+        1,
+        "reserveSpend must execute as a single atomic UPDATE"
+      );
+    }
+  );
+});
+
+test("retrieveRelevantMemories negatively caches HTTP 401 embedding failures for 10m and reserveSpend enforces limit", async () => {
+  resetEmbeddingNegativeCache();
+  await withChatHarness({}, async () => {
+    const savedFetch = globalThis.fetch;
+    let embedAttempts = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (hasHttpsHost(urlStr, "generativelanguage.googleapis.com") && urlStr.endsWith(":embedContent")) {
+        embedAttempts += 1;
+        return new Response(JSON.stringify({ error: { code: 401, message: "API key not valid" } }), { status: 401 });
+      }
+      return savedFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const preloadedRow = {
+        id: "mem-emb",
+        user_id: USER_ID,
+        content: encryptContent("User loves TypeScript"),
+        tags: "[]",
+        category: "preference",
+        scope: "global",
+        status: "approved",
+        project_id: null,
+        source_type: "manual",
+        source_conv_id: null,
+        embedding: JSON.stringify([0.1, 0.2, 0.3]),
+        embedding_model: "text-embedding-004",
+        confidence: 1,
+        importance: 0.9,
+        sensitivity: "normal",
+        expires_at: null,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+      };
+      const settings = { enabled: true, readEnabled: true, suggestionsEnabled: true, autoSavePreferences: false };
+      await retrieveRelevantMemories({
+        userId: USER_ID,
+        query: "typescript",
+        preloadedSettings: settings,
+        preloadedRows: [preloadedRow],
+      });
+      await retrieveRelevantMemories({
+        userId: USER_ID,
+        query: "typescript again",
+        preloadedSettings: settings,
+        preloadedRows: [preloadedRow],
+      });
+      assert.equal(embedAttempts, 1, "HTTP 401 embedding rejection must be negatively cached for 10m");
+      await reserveSpend(USER_ID, 0.1, false);
+    } finally {
+      globalThis.fetch = savedFetch;
+      resetEmbeddingNegativeCache();
+    }
+  });
 });

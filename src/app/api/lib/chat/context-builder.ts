@@ -8,13 +8,16 @@ import {
 import type { KaoriContentBlock, KaoriMessage } from "../core-types";
 import { decryptContent } from "../crypto";
 import {
-  findProject,
-  getConversationAttachments,
   getConversationMessages,
+  getDb,
+  mapRows,
+  type DBMessage,
   type DBMessageAttachment,
+  type DBProject,
+  type DBUserMemory,
 } from "../db";
 import { logger } from "../logger";
-import { retrieveRelevantMemories } from "../memory/service";
+import { retrieveRelevantMemories, type MemorySettings } from "../memory/service";
 import { resolveModelForFeatureMode } from "../model-routing";
 import { buildSystemPrompt } from "../system-prompt";
 import { modelSupportsVision, type ValidatedUploadFile } from "../validation";
@@ -61,13 +64,74 @@ export async function buildChatContext({
   hasImages: boolean;
   initialLastPdfBase64: string | undefined;
 }): Promise<BuiltChatContext> {
-  let dbMessages = await getConversationMessages(chatId, userId);
+  // Load history, attachments, memory settings, approved memories, and project in ONE Turso round trip.
+  const db = await getDb();
+  const readStatements: Array<{ sql: string; args: (string | null)[] }> = [
+    {
+      sql: `SELECT m.* FROM messages m
+        JOIN conversations c ON m.conversation_id = c.id
+        WHERE m.conversation_id = ? AND c.user_id = ?
+        ORDER BY m.created_at ASC, m.rowid ASC`,
+      args: [chatId, userId],
+    },
+    {
+      sql: `SELECT a.* FROM message_attachments a
+        JOIN conversations c ON a.conversation_id = c.id
+        WHERE a.conversation_id = ? AND c.user_id = ?
+        ORDER BY a.created_at ASC, a.rowid ASC`,
+      args: [chatId, userId],
+    },
+    {
+      sql: "SELECT enabled, read_enabled, suggestions_enabled, auto_save_preferences FROM memory_settings WHERE user_id = ?",
+      args: [userId],
+    },
+    {
+      sql: `SELECT * FROM user_memories
+        WHERE user_id = ? AND status = 'approved'
+          AND (expires_at IS NULL OR expires_at > unixepoch())
+          AND (scope = 'global' OR (scope = 'project' AND project_id = ?))
+        ORDER BY importance DESC, updated_at DESC LIMIT 100`,
+      args: [userId, projectId || null],
+    },
+  ];
+  if (projectId) {
+    readStatements.push({
+      sql: "SELECT * FROM projects WHERE id = ? AND user_id = ?",
+      args: [projectId, userId],
+    });
+  }
+  const batchResults = await db.batch(readStatements, "read");
+  let dbMessages = mapRows<DBMessage>(batchResults[0]);
   for (const delayMs of [50, 150]) {
     if (dbMessages.some((m) => m.id === userMsgId)) break;
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     dbMessages = await getConversationMessages(chatId, userId);
   }
-  const attachments = await getConversationAttachments(chatId, userId);
+  const attachments = mapRows<DBMessageAttachment>(batchResults[1]).map((attachment) => ({
+    ...attachment,
+    encrypted_data: decryptContent(attachment.encrypted_data),
+  }));
+  const settingsRow = mapRows<{
+    enabled: number;
+    read_enabled: number;
+    suggestions_enabled: number;
+    auto_save_preferences: number;
+  }>(batchResults[2])[0];
+  const memorySettings: MemorySettings = settingsRow
+    ? {
+        enabled: settingsRow.enabled === 1,
+        readEnabled: settingsRow.read_enabled === 1,
+        suggestionsEnabled: settingsRow.suggestions_enabled === 1,
+        autoSavePreferences: settingsRow.auto_save_preferences === 1,
+      }
+    : {
+        enabled: true,
+        readEnabled: true,
+        suggestionsEnabled: true,
+        autoSavePreferences: false,
+      };
+  const preloadedMemoryRows = mapRows<DBUserMemory>(batchResults[3]);
+  const project = projectId ? mapRows<DBProject>(batchResults[4])[0] ?? null : null;
   let lastPdfBase64 = initialLastPdfBase64;
   if (!lastPdfBase64) {
     for (let i = attachments.length - 1; i >= 0; i -= 1) {
@@ -193,16 +257,15 @@ export async function buildChatContext({
   const providerMessages = compactProviderHistory(anthropicMessages);
   anthropicMessages.splice(0, anthropicMessages.length, ...providerMessages);
 
-  // Dynamic system prompt
-  const [project, memories] = await Promise.all([
-    projectId ? findProject(projectId, userId) : Promise.resolve(null),
-    retrieveRelevantMemories({
-      userId,
-      projectId,
-      query: validatedMessage,
-      limit: MAX_MEMORY_CONTEXT_ITEMS,
-    }),
-  ]);
+  // Dynamic system prompt (reuses batched project + memory data; skips embedding API if none stored)
+  const memories = await retrieveRelevantMemories({
+    userId,
+    projectId,
+    query: validatedMessage,
+    limit: MAX_MEMORY_CONTEXT_ITEMS,
+    preloadedSettings: memorySettings,
+    preloadedRows: preloadedMemoryRows,
+  });
   const contextSections: string[] = [];
   // Place static project instructions before per-turn mode/memories so provider KV prefix caching stays warm
   if (project?.instructions) {
