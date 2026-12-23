@@ -15,8 +15,6 @@ import {
   KaoriMessage,
 } from "../lib/core-types";
 import { handleApiError } from "../lib/http";
-import { streamGroqChatCompletion } from "../lib/groq";
-import { streamGeminiChatCompletion } from "../lib/gemini";
 import { buildSystemPrompt } from "../lib/system-prompt";
 import { encryptContent, decryptContent } from "../lib/crypto";
 import { checkChatRateLimit, checkHeavyChatRateLimit } from "../lib/rate-limit";
@@ -30,7 +28,6 @@ import {
   modelSupportsVision,
   validateMessage,
   validateModel,
-  validateThinkingCap,
   validateUploadFiles,
   type ValidatedUploadFile,
 } from "../lib/validation";
@@ -48,17 +45,12 @@ import {
   retrieveRelevantMemories,
   suggestMemoriesFromMessage,
 } from "../lib/memory/service";
-import { createReasoningSummaryParser } from "../lib/thinking-parser";
 import {
   compactProviderHistory,
-  createXmlToolCallStreamFilter,
   formatAffinityUnavailableError,
-  getMaxTokensForModel,
   hasConversationDocumentContext,
-  hasToolCallHistory,
   isNativeThinkingModel,
   parseStoredMessageContent,
-  parseXmlToolCalls,
   selectToolsForRequest,
   stripReasoningFromHistory,
 } from "../lib/chat-helpers";
@@ -67,9 +59,13 @@ import {
   MAX_MEMORY_CONTEXT_CHARS,
   MAX_MEMORY_CONTEXT_ITEMS,
   MAX_PROJECT_CONTEXT_CHARS,
-  type StreamEvent,
   type ToolUseBlock,
 } from "../lib/chat/types";
+import {
+  consumeProviderStream,
+  openProviderStream,
+  readProviderStreamResult,
+} from "../lib/chat/provider-stream";
 import {
   buildQuartzwallBlockReply,
   createTextStreamResponse,
@@ -87,61 +83,6 @@ import {
 
 // Hosted reasoning models can have a long cold start before streaming begins.
 export const maxDuration = 300;
-
-async function readProviderStreamResult(response: Response): Promise<{ text: string; thinkingChars: number }> {
-  if (!response.body) throw new Error("Model stream was empty");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let text = "";
-  let thinkingChars = 0;
-
-  const processLine = (rawLine: string) => {
-    const line = rawLine.replace(/\r$/, "");
-    if (!line.startsWith("data: ")) return;
-    const data = line.slice(6).trim();
-    if (!data || data === "[DONE]") return;
-    try {
-      const event = JSON.parse(data) as StreamEvent & { error?: string; text?: string };
-      if (event.type === "error") throw new Error(event.error || "Model stream failed");
-      if (event.type === "thinking_delta") {
-        const thought = event.text || event.delta?.text || "";
-        thinkingChars += thought.length;
-      }
-      if (event.type === "content_block_delta" && event.delta?.type === "text_delta") {
-        text += event.delta.text || "";
-      }
-    } catch (error) {
-      if (error instanceof SyntaxError) return;
-      throw error;
-    }
-  };
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      processLine(line);
-    }
-  }
-
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const trailingLine of buffer.split("\n")) {
-      processLine(trailingLine);
-    }
-  }
-
-  const cleanedText = text.replace(/<(think|thought|reasoning)>([\s\S]*?)<\/\1>/gi, (_full, _tag, inner: string) => {
-    thinkingChars += inner.trim().length;
-    return "";
-  });
-
-  return { text: cleanedText.trim(), thinkingChars };
-}
 
 export async function POST(req: NextRequest) {
   let userId: string | undefined;
@@ -564,74 +505,21 @@ export async function POST(req: NextRequest) {
             let response;
 
             const attemptStream = async (model: string, streamMessages: KaoriMessage[] = currentMessages) => {
-              type ProviderToolChoice = "auto" | "none";
-              const toolHistoryPresent = hasToolCallHistory(streamMessages);
-              const activeTools = forceAnswer
-                ? (toolHistoryPresent ? requestTools : [])
-                : requestTools;
-              const toolChoice: ProviderToolChoice | undefined =
-                forceAnswer && toolHistoryPresent && activeTools.length > 0 ? "none" : undefined;
-              const effectiveThinkingCap = validateThinkingCap(model, requestedThinkingCap);
-              const maxTokens = getMaxTokensForModel({
-                model,
-                featureMode,
-                thinkingCap: effectiveThinkingCap,
-              });
               if (!spendReserved) {
                 await reserveChatSpend(user.id, Boolean(user.is_pro), requestReserveUsd);
                 spendReserved = true;
               }
               providerCallCount += 1;
-              if (model.startsWith("nvidia/")) {
-                const { streamNvidiaChatCompletion } = await import("../lib/nvidia");
-                const nvidiaOptions: Parameters<typeof streamNvidiaChatCompletion>[0] & { toolChoice?: ProviderToolChoice } = {
-                  model,
-                  messages: streamMessages,
-                  system: systemPrompt,
-                  tools: activeTools,
-                  maxTokens,
-                  ...(toolChoice ? { toolChoice } : {}),
-                  signal: req.signal,
-                };
-                return await streamNvidiaChatCompletion(nvidiaOptions);
-              } else if (model.startsWith("deepseek-ai/") || model.includes("deepseek")) {
-                const { streamNvidiaChatCompletion } = await import("../lib/nvidia");
-                const deepseekOptions: Parameters<typeof streamNvidiaChatCompletion>[0] & { toolChoice?: ProviderToolChoice } = {
-                  model: model.startsWith("deepseek-ai/") ? model : `deepseek-ai/${model}`,
-                  messages: streamMessages,
-                  system: systemPrompt,
-                  tools: activeTools,
-                  maxTokens,
-                  ...(toolChoice ? { toolChoice } : {}),
-                  signal: req.signal,
-                };
-                return await streamNvidiaChatCompletion(deepseekOptions);
-              } else if (model.startsWith("gemini-")) {
-                const geminiOptions: Parameters<typeof streamGeminiChatCompletion>[0] & { toolChoice?: ProviderToolChoice } = {
-                  model,
-                  messages: streamMessages,
-                  system: systemPrompt,
-                  tools: activeTools,
-                  maxTokens,
-                  thinkingCap: effectiveThinkingCap,
-                  ...(toolChoice ? { toolChoice } : {}),
-                  signal: req.signal,
-                };
-                return await streamGeminiChatCompletion(geminiOptions);
-              } else if (model.startsWith("llama-") || model.startsWith("mixtral-") || model.startsWith("meta-llama/") || model.startsWith("openai/") || model.startsWith("qwen/")) {
-                const groqOptions: Parameters<typeof streamGroqChatCompletion>[0] & { toolChoice?: ProviderToolChoice } = {
-                  model,
-                  messages: streamMessages,
-                  system: systemPrompt,
-                  tools: activeTools,
-                  maxTokens,
-                  ...(toolChoice ? { toolChoice } : {}),
-                  signal: req.signal,
-                };
-                return await streamGroqChatCompletion(groqOptions);
-              } else {
-                throw new Error(`Model ${model} is not supported`);
-              }
+              return openProviderStream({
+                model,
+                messages: streamMessages,
+                system: systemPrompt,
+                requestTools,
+                forceAnswer,
+                featureMode,
+                requestedThinkingCap,
+                signal: req.signal,
+              });
             };
 
             if (featureMode === "council" && !councilPrepared) {
@@ -948,182 +836,25 @@ export async function POST(req: NextRequest) {
             if (!response) {
               throw new Error("Stream failed to initialize");
             }
-            const reader = response.body!.getReader();
-            const decoder = new TextDecoder();
-            let buffer = "";
-            const activeToolsByIndex = new Map<number, { block: ToolUseBlock; json: string }>();
-            const finalizeToolBlock = (entry: { block: ToolUseBlock; json: string }) => {
-              try {
-                entry.block.input = JSON.parse(entry.json || "{}");
-              } catch {
-                entry.block.input = {};
-              }
-              toolUseBlocks.push(entry.block);
-            };
-            const emitAnswerText = (text: string) => {
-              if (!text) return;
-              fullAssistantContent += text;
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text", text })}\n\n`));
-            };
-            const emitThinkingText = (text: string) => {
-              if (!text) return;
-              roundThinking += text;
-              totalThinkingChars += text.length;
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "thinking_delta", text })}\n\n`));
-            };
-            const xmlToolCallFilter = createXmlToolCallStreamFilter(emitAnswerText);
-            const reasoningSummaryParser = createReasoningSummaryParser(
-              emitThinkingText,
-              (answerChunk) => xmlToolCallFilter.push(answerChunk)
-            );
-
-            const processSseLine = (rawLine: string) => {
-              const line = rawLine.replace(/\r$/, "");
-              if (!line.startsWith("data: ")) return;
-              const data = line.slice(6).trim();
-              if (!data || data === "[DONE]") return;
-
-              try {
-                const event = JSON.parse(data) as StreamEvent & { error?: string };
-                if (event.type === "error") {
-                  throw new Error(event.error || "Model stream failed");
-                }
-                const eventIdx = typeof event.index === "number" ? event.index : 0;
-
-                if (event.type === "content_block_start") {
-                  if (event.content_block?.type === "tool_use") {
-                    const existing = activeToolsByIndex.get(eventIdx);
-                    if (existing) {
-                      finalizeToolBlock(existing);
-                    }
-                    const startedTool: ToolUseBlock = {
-                      id: event.content_block.id || uuid(),
-                      name: event.content_block.name || "unknown",
-                      input: {},
-                      extra_content: event.content_block.extra_content,
-                    };
-                    activeToolsByIndex.set(eventIdx, { block: startedTool, json: "" });
-
-                    controller.enqueue(
-                      encoder.encode(
-                        `data: ${JSON.stringify({
-                          type: "tool_use_start",
-                          tool: startedTool.name,
-                        })}\n\n`
-                      )
-                    );
-                  }
-                }
-
-                // Forward provider-native thinking/reasoning tokens to client
-                if (event.type === "thinking_delta") {
-                  const text = (event as any).text || event.delta?.text || "";
-                  if (text) {
-                    emitThinkingText(text);
-                  }
-                }
-
-                if (event.type === "content_block_delta") {
-                  if (event.delta?.type === "text_delta") {
-                    const text = event.delta.text || "";
-                    reasoningSummaryParser.push(text);
-                  }
-
-                  if (event.delta?.type === "input_json_delta") {
-                    const active = activeToolsByIndex.get(eventIdx);
-                    if (active) {
-                      active.json += event.delta.partial_json || "";
-                    }
-                  }
-                }
-
-                if ((event.type === "content_block_extra" || event.extra_content) && activeToolsByIndex.size > 0) {
-                  const extra = event.extra_content || (event as any).extra_content;
-                  const target = activeToolsByIndex.get(eventIdx) ?? [...activeToolsByIndex.values()].pop();
-                  if (extra && target) {
-                    target.block.extra_content = {
-                      ...(target.block.extra_content || {}),
-                      ...extra,
-                    };
-                  }
-                }
-
-                if (event.delta?.extra_content && activeToolsByIndex.size > 0) {
-                  const target = activeToolsByIndex.get(eventIdx) ?? [...activeToolsByIndex.values()].pop();
-                  if (target) {
-                    target.block.extra_content = {
-                      ...(target.block.extra_content || {}),
-                      ...event.delta.extra_content,
-                    };
-                  }
-                }
-
-                if (event.type === "content_block_stop" && activeToolsByIndex.size > 0) {
-                  if (typeof event.index === "number" && activeToolsByIndex.has(event.index)) {
-                    finalizeToolBlock(activeToolsByIndex.get(event.index)!);
-                    activeToolsByIndex.delete(event.index);
-                  } else {
-                    for (const idx of [...activeToolsByIndex.keys()].sort((a, b) => a - b)) {
-                      finalizeToolBlock(activeToolsByIndex.get(idx)!);
-                    }
-                    activeToolsByIndex.clear();
-                  }
-                }
-              } catch (error) {
-                if (error instanceof SyntaxError) return;
-                throw error;
-              }
-            };
-
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-
-              buffer += decoder.decode(value, { stream: true });
-              const lines = buffer.split("\n");
-              buffer = lines.pop() || "";
-
-              for (const line of lines) {
-                processSseLine(line);
-              }
-            }
-
-            buffer += decoder.decode();
-            if (buffer.trim()) {
-              for (const trailingLine of buffer.split("\n")) {
-                processSseLine(trailingLine);
-              }
-            }
-            buffer = "";
-
-            for (const idx of [...activeToolsByIndex.keys()].sort((a, b) => a - b)) {
-              finalizeToolBlock(activeToolsByIndex.get(idx)!);
-            }
-            activeToolsByIndex.clear();
-
-            reasoningSummaryParser.flush();
-            xmlToolCallFilter.flush();
-
-            // ── Parse XML-style tool calls captured cleanly from text stream ──
-            for (const xmlBlock of xmlToolCallFilter.getXmlBlocks()) {
-              for (const parsedCall of parseXmlToolCalls(xmlBlock)) {
-                if (!forceAnswer) {
-                  toolUseBlocks.push({
-                    id: `xml-tool-${uuid()}`,
-                    name: parsedCall.name,
-                    input: parsedCall.input,
-                  });
-                  controller.enqueue(
-                    encoder.encode(
-                      `data: ${JSON.stringify({
-                        type: "tool_use_start",
-                        tool: parsedCall.name,
-                      })}\n\n`
-                    )
-                  );
-                }
-              }
-            }
+            const parsedToolCalls = await consumeProviderStream({
+              response,
+              forceAnswer,
+              emitText: (text) => {
+                if (!text) return;
+                fullAssistantContent += text;
+                controller.enqueue(encodeSseEvent(encoder, { type: "text", text }));
+              },
+              emitThinking: (text) => {
+                if (!text) return;
+                roundThinking += text;
+                totalThinkingChars += text.length;
+                controller.enqueue(encodeSseEvent(encoder, { type: "thinking_delta", text }));
+              },
+              emitToolUseStart: (tool) => {
+                controller.enqueue(encodeSseEvent(encoder, { type: "tool_use_start", tool }));
+              },
+            });
+            toolUseBlocks.push(...parsedToolCalls);
 
             // If model wants to use tools, execute them and continue
             if (!forceAnswer && toolUseBlocks.length > 0) {

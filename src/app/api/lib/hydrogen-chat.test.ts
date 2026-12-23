@@ -462,9 +462,13 @@ test("chat and chats/[id] routes satisfy Next.js Route Handler export rules and 
   assert.deepEqual(chatsIdExports.sort(), ["DELETE", "GET", "PATCH"]);
 
   // Verify validation errors return HTTP 400 instead of 500, Groq receives signal, and unsafe ! assertion is gone
+  const providerStreamSrc = fs.readFileSync(
+    path.join(REPO_ROOT, "src/app/api/lib/chat/provider-stream.ts"),
+    "utf8"
+  );
   assert.ok(chatRouteSrc.includes("validateUploadFiles(files)"));
   assert.ok(chatRouteSrc.includes("{ status: 400 }"));
-  assert.ok(chatRouteSrc.includes("streamGroqChatCompletion(groqOptions)"));
+  assert.ok(providerStreamSrc.includes("streamGroqChatCompletion(groqOptions)"));
   assert.ok(chatRouteSrc.includes("validatedFiles.length === 0"));
   assert.equal(chatsIdRouteSrc.includes("findConversation(id, user.id))!"), false);
 });
