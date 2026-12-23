@@ -16,6 +16,7 @@
     "db:migrate": "npx tsx scripts/db-migrate.ts",
     "db:status": "npx tsx scripts/db-migrate.ts --status",
     "db:unlock": "npx tsx scripts/db-migrate.ts --unlock",
+    "db:export": "npx tsx scripts/export-db.ts",
     "backup": "npx tsx scripts/backup-db.ts",
     "postinstall": "node scripts/patch-braces.js"
   },
