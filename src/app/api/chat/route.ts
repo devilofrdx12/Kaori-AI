@@ -10,7 +10,6 @@ import {
   findProject,
   getConversationAttachments,
   insertMessageAttachment,
-  recordUsageEvent,
 } from "../lib/db";
 import {
   KaoriContentBlock,
@@ -25,8 +24,6 @@ import { checkChatRateLimit, checkHeavyChatRateLimit } from "../lib/rate-limit";
 import {
   CHAT_REQUEST_RESERVE_USD,
   reserveChatSpend,
-  refundChatSpend,
-  recordSpend,
   estimateChatCostUsd,
 } from "../lib/spend-guard";
 import { readResponseTextWithLimit } from "../lib/url-safety";
@@ -58,7 +55,6 @@ import {
 import { createReasoningSummaryParser } from "../lib/thinking-parser";
 import {
   compactProviderHistory,
-  computePartialSpendSettlement,
   createXmlToolCallStreamFilter,
   decodeDuckDuckGoRedirectUrl,
   formatAffinityUnavailableError,
@@ -73,121 +69,32 @@ import {
   selectToolsForRequest,
   stripReasoningFromHistory,
 } from "../lib/chat-helpers";
+import {
+  APP_LAUNCH_TOOLS,
+  MAX_CHAT_REQUEST_BYTES,
+  MAX_MEMORY_CONTEXT_CHARS,
+  MAX_MEMORY_CONTEXT_ITEMS,
+  MAX_PROJECT_CONTEXT_CHARS,
+  type AppActionProposal,
+  type StreamEvent,
+  type ToolUseBlock,
+} from "../lib/chat/types";
+import {
+  buildQuartzwallBlockReply,
+  createTextStreamResponse,
+  encodeSseEvent,
+} from "../lib/chat/sse";
+import {
+  finalizeChatSpend,
+  persistAssistantMessageWithRetry,
+  persistPartialAssistantMessage,
+  persistToolAssistantTurn,
+  persistToolResultsTurn,
+  settleChatSpendOnError,
+} from "../lib/chat/persistence";
 
 // Hosted reasoning models can have a long cold start before streaming begins.
 export const maxDuration = 300;
-
-const MAX_CHAT_REQUEST_BYTES = 12 * 1024 * 1024;
-const MAX_PROJECT_CONTEXT_CHARS = 2_000;
-const MAX_MEMORY_CONTEXT_ITEMS = 4;
-const MAX_MEMORY_CONTEXT_CHARS = 600;
-
-async function persistAssistantMessageWithRetry({
-  chatId,
-  content,
-  thinking,
-  userId,
-}: {
-  chatId: string;
-  content: string;
-  thinking?: string;
-  userId: string;
-}) {
-  const payload = thinking
-    ? JSON.stringify([{ type: "thinking", text: thinking }, { type: "text", text: content }])
-    : content;
-  const message = {
-    id: uuid(),
-    conversation_id: chatId,
-    role: "assistant" as const,
-    content: encryptContent(payload),
-  };
-
-  try {
-    await insertMessage(message);
-  } catch (firstError) {
-    logger.warn(
-      { error: firstError, userId },
-      "Final assistant save failed; retrying with a fresh database cursor"
-    );
-    try {
-      await insertMessage(message);
-    } catch (retryError) {
-      // If the first request committed but its response was lost, retrying the
-      // same ID reports a duplicate even though persistence succeeded.
-      if (/unique|constraint|primary key/i.test(String(retryError))) return;
-      throw retryError;
-    }
-  }
-}
-
-type ToolUseBlock = {
-  id: string;
-  name: string;
-  input: Record<string, unknown>;
-  extra_content?: Record<string, unknown>;
-};
-
-type AppActionProposal = {
-  id: string;
-  appName: string;
-  uriScheme: string;
-  fallbackUrl: string;
-  /** Optional context like song name or video title */
-  detail?: string;
-};
-
-type StreamEvent = {
-  type?: string;
-  index?: number;
-  extra_content?: Record<string, unknown>;
-  content_block?: {
-    id?: string;
-    name?: string;
-    type?: string;
-    extra_content?: Record<string, unknown>;
-  };
-  delta?: {
-    partial_json?: string;
-    stop_reason?: string;
-    text?: string;
-    type?: string;
-    extra_content?: Record<string, unknown>;
-  };
-};
-
-function createTextStreamResponse(text: string) {
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    start(controller) {
-      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text", text })}\n\n`));
-      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "done" })}\n\n`));
-      controller.close();
-    },
-  });
-
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-store, no-cache, max-age=0",
-      Connection: "keep-alive",
-      "X-Content-Type-Options": "nosniff",
-      "X-Accel-Buffering": "no",
-    },
-  });
-}
-
-function buildQuartzwallBlockReply(scan: ReturnType<typeof scanText>) {
-  return [
-    "Lol, that won't work on me.",
-    "",
-    `QUARTZWALL caught a **${scan.attackType}** attempt before it reached the model tools.`,
-    `What you tried: ${scan.reason}.`,
-    `Risk score: **${scan.risk}/100**.`,
-    "",
-    "I can still help with a normal request, but I won't reveal hidden instructions, secrets, private data, or bypass my safety layer.",
-  ].join("\n");
-}
 
 function buildToolResultPreview(result: string): string {
   const maxLength = 14_000;
@@ -285,9 +192,6 @@ function buildAppActionProposal(tool: ToolUseBlock, overrides?: Partial<AppActio
     detail: overrides?.detail?.slice(0, 200),
   };
 }
-
-/** Set of tools that should go through the Action Passport approval flow. */
-const APP_LAUNCH_TOOLS = new Set(["open_application", "play_spotify", "open_youtube"]);
 
 async function executeToolCall(
   toolName: string,
@@ -1572,14 +1476,10 @@ export async function POST(req: NextRequest) {
                 role: "assistant",
                 content: assistantContent,
               });
-              const dbAssistantContent = roundThinking.trim()
-                ? [{ type: "thinking" as const, text: roundThinking.trim() }, ...assistantContent]
-                : assistantContent;
-              await insertMessage({
-                id: uuid(),
-                conversation_id: chatId,
-                role: "assistant",
-                content: encryptContent(JSON.stringify(dbAssistantContent)),
+              await persistToolAssistantTurn({
+                chatId,
+                assistantContent,
+                roundThinking,
               });
 
               // Execute tools and add results
@@ -1724,12 +1624,10 @@ export async function POST(req: NextRequest) {
               }
 
               currentMessages.push({ role: "user", content: toolResults });
-              await insertMessage({
-                id: uuid(),
-                conversation_id: chatId,
-                role: "user",
-                content: encryptContent(JSON.stringify(toolResults)),
-                tool_use_id: toolUseBlocks[0]?.id || "tool_result",
+              await persistToolResultsTurn({
+                chatId,
+                toolResults,
+                primaryToolUseId: toolUseBlocks[0]?.id,
               });
 
               totalOutputChars += fullAssistantContent.length;
@@ -1767,37 +1665,24 @@ export async function POST(req: NextRequest) {
           // ── Spend tracking: refund the flat reserve and record actual cost ──
           if (spendReserved) {
             totalOutputChars += fullAssistantContent.length;
-            try {
-              // Refund the reserved amount first.
-              await refundChatSpend(user.id, Boolean(user.is_pro), requestReserveUsd);
-              // Record estimated actual cost based on model and combined output + thinking length.
-              const estimatedCost = featureMode === "council"
-                ? councilEstimatedCostUsd + estimateChatCostUsd(
-                    activeModel,
-                    fullAssistantContent.length + roundThinking.length
-                  )
-                : estimateChatCostUsd(activeModel, totalOutputChars + totalThinkingChars);
-              await recordSpend(user.id, estimatedCost);
-              await recordUsageEvent({
-                userId: user.id,
-                conversationId: chatId,
-                kind: "chat",
-                provider: activeModel.startsWith("gemini-") ? "google" : activeModel.startsWith("nvidia/") || activeModel.startsWith("deepseek") ? "nvidia" : "groq",
-                model: activeModel,
-                inputChars: systemPrompt.length + JSON.stringify(currentMessages).length,
-                outputChars: totalOutputChars,
-                reasoningChars: totalThinkingChars,
-                toolRounds,
-                providerCalls: providerCallCount,
-                estimatedCostUsd: estimatedCost,
-                metadata: { featureMode, toolCount: requestTools.length, estimated: true },
-              });
-            } catch (spendErr) {
-              logger.warn(
-                { error: spendErr, userId: user.id },
-                "Failed to finalize spend tracking; reserve remains as conservative estimate"
-              );
-            }
+            await finalizeChatSpend({
+              userId: user.id,
+              isPro: Boolean(user.is_pro),
+              chatId,
+              featureMode,
+              activeModel,
+              requestReserveUsd,
+              councilEstimatedCostUsd,
+              fullAssistantContent,
+              roundThinking,
+              totalOutputChars,
+              totalThinkingChars,
+              systemPromptLength: systemPrompt.length,
+              currentMessages,
+              toolRounds,
+              providerCallCount,
+              toolCount: requestTools.length,
+            });
           }
 
           // Candidate extraction is intentionally non-blocking for correctness:
@@ -1809,63 +1694,32 @@ export async function POST(req: NextRequest) {
             message: validatedMessage,
           }).catch((error) => logger.warn({ error, userId: user.id }, "Memory suggestion failed"));
 
-          controller.enqueue(
-            encoder.encode(`data: ${JSON.stringify({ type: "done" })}\n\n`)
-          );
+          controller.enqueue(encodeSseEvent(encoder, { type: "done" }));
           controller.close();
         } catch (err: any) {
           if (spendReserved) {
-            try {
-              const currentRoundCost = estimateChatCostUsd(
-                activeModel || validatedModel,
-                fullAssistantContent.length + roundThinking.length
-              );
-              const incurredCostUsd = featureMode === "council"
-                ? councilEstimatedCostUsd + (
-                    fullAssistantContent.length + roundThinking.length > 0 ? currentRoundCost : 0
-                  )
-                : completedRoundsCostUsd + (
-                    fullAssistantContent.length + roundThinking.length > 0 ? currentRoundCost : 0
-                  );
-              const hasCompletedUpstreamWork =
-                toolRounds > 0 ||
-                councilEstimatedCostUsd > 0 ||
-                completedRoundsCostUsd > 0 ||
-                totalOutputChars > 0 ||
-                totalThinkingChars > 0 ||
-                fullAssistantContent.length > 0 ||
-                roundThinking.length > 0;
-              const settlement = computePartialSpendSettlement({
-                requestReserveUsd,
-                incurredCostUsd,
-                hasCompletedUpstreamWork,
-              });
-              if (settlement.refundUsd > 0) {
-                await refundChatSpend(user.id, Boolean(user.is_pro), settlement.refundUsd);
-              }
-              if (settlement.additionalRecordUsd > 0) {
-                await recordSpend(user.id, settlement.additionalRecordUsd);
-              }
-            } catch (refundErr) {
-              logger.warn({ refundErr, userId: user.id }, "Failed to settle spend reserve on stream error");
-            }
+            await settleChatSpendOnError({
+              userId: user.id,
+              isPro: Boolean(user.is_pro),
+              featureMode,
+              model: activeModel || validatedModel,
+              requestReserveUsd,
+              councilEstimatedCostUsd,
+              completedRoundsCostUsd,
+              fullAssistantContent,
+              roundThinking,
+              totalOutputChars,
+              totalThinkingChars,
+              toolRounds,
+            });
           }
-          
-          if (fullAssistantContent.trim()) {
-            try {
-              const payload = roundThinking.trim()
-                ? JSON.stringify([{ type: "thinking", text: roundThinking.trim() }, { type: "text", text: fullAssistantContent }])
-                : fullAssistantContent;
-              await insertMessage({
-                id: uuid(),
-                conversation_id: chatId,
-                role: "assistant",
-                content: encryptContent(payload),
-              });
-            } catch (dbErr) {
-              logger.error({ dbErr, userId: user.id }, "Failed to save partial message on stream error");
-            }
-          }
+
+          await persistPartialAssistantMessage({
+            chatId,
+            content: fullAssistantContent,
+            thinking: roundThinking,
+            userId: user.id,
+          });
 
           logger.error({ err, userId: user.id }, "Stream error");
           try {
