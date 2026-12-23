@@ -55,4 +55,5 @@ export type ToolRequestContext = {
   baseUrl: string;
   cookieHeader?: string;
   activeModel?: string;
+  signal?: AbortSignal;
 };

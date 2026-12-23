@@ -1,6 +1,7 @@
 import { v4 as uuid } from "uuid";
 import {
   decodeDuckDuckGoRedirectUrl,
+  pickSafeToolDisplayInput,
   prepareValidatedToolInput,
   resolvePdfVisionModel,
 } from "../chat-helpers";
@@ -67,6 +68,11 @@ export function buildAppActionProposal(
   };
 }
 
+function createToolSignal(timeoutMs: number, requestSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return requestSignal ? AbortSignal.any([requestSignal, timeoutSignal]) : timeoutSignal;
+}
+
 export async function executeToolCall(
   toolName: string,
   toolInput: Record<string, unknown>,
@@ -97,8 +103,11 @@ export async function executeToolCall(
           topic: toolInput.topic,
           time_range: toolInput.time_range,
         }),
-        signal: AbortSignal.timeout(25_000),
+        signal: createToolSignal(25_000, requestContext?.signal),
       });
+      if (!resp.ok) {
+        return `Search error: upstream returned HTTP ${resp.status}.`;
+      }
       const data = await resp.json();
       if (data.error) return `Search error: ${data.error}`;
 
@@ -152,8 +161,11 @@ export async function executeToolCall(
         method: "POST",
         headers: internalHeaders,
         body: JSON.stringify({ url: toolInput.url }),
-        signal: AbortSignal.timeout(25_000),
+        signal: createToolSignal(25_000, requestContext?.signal),
       });
+      if (!resp.ok) {
+        return `Fetch error: upstream returned HTTP ${resp.status}.`;
+      }
       const data = await resp.json();
       if (data.error) return `Fetch error: ${data.error}`;
 
@@ -270,7 +282,7 @@ export async function executeToolCall(
             ]
           }]
         }),
-        signal: AbortSignal.timeout(30_000),
+        signal: createToolSignal(30_000, requestContext?.signal),
       });
       if (!resp.ok) {
         return `Error: Vision analysis request failed (${resp.status}).`;
@@ -289,7 +301,7 @@ export async function executeToolCall(
       const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
       const resp = await fetch(searchUrl, {
         headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
-        signal: AbortSignal.timeout(10_000),
+        signal: createToolSignal(10_000, requestContext?.signal),
       });
       if (!resp.ok) return "Could not search Spotify right now.";
       const html = await readResponseTextWithLimit(resp, 512 * 1024);
@@ -318,7 +330,7 @@ export async function executeToolCall(
       const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(duckQuery)}`;
       const resp = await fetch(searchUrl, {
         headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
-        signal: AbortSignal.timeout(10_000),
+        signal: createToolSignal(10_000, requestContext?.signal),
       });
       if (!resp.ok) {
         return `Found YouTube search: https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
@@ -357,6 +369,7 @@ export async function executeAuthorizedToolBatch({
   baseUrl,
   cookieHeader,
   activeModel,
+  signal,
   emitEvent,
   onUsageDelta,
 }: {
@@ -367,6 +380,7 @@ export async function executeAuthorizedToolBatch({
   baseUrl: string;
   cookieHeader?: string;
   activeModel: string;
+  signal?: AbortSignal;
   emitEvent: (payload: Record<string, unknown>) => void;
   onUsageDelta?: (delta: ToolUsageDelta) => void;
 }): Promise<{
@@ -380,6 +394,7 @@ export async function executeAuthorizedToolBatch({
 
   for (const tool of toolUseBlocks) {
     const candidateInput = prepareValidatedToolInput(tool.name, tool.input);
+    const displayInput = pickSafeToolDisplayInput(tool.name, candidateInput);
 
     logger.info({ userId, tool: tool.name }, "Tool call");
 
@@ -403,7 +418,11 @@ export async function executeAuthorizedToolBatch({
       );
       result = `Lol, that won't work on me.\n\nQUARTZWALL blocked the ${tool.name} tool call because it looked like unsafe tool use: ${policyVerdict.reason}.\nRisk score: ${policyVerdict.risk}/100.`;
     } else {
-      emitEvent({ type: "tool_executing", tool: tool.name });
+      emitEvent({
+        type: "tool_executing",
+        tool: tool.name,
+        ...(displayInput ? { input: displayInput } : {}),
+      });
 
       if (APP_LAUNCH_TOOLS.has(tool.name)) {
         let action: AppActionProposal;
@@ -413,6 +432,7 @@ export async function executeAuthorizedToolBatch({
             baseUrl,
             cookieHeader,
             activeModel,
+            signal,
           });
 
           if (tool.name === "play_spotify") {
@@ -452,6 +472,7 @@ export async function executeAuthorizedToolBatch({
           baseUrl,
           cookieHeader,
           activeModel,
+          signal,
         });
         if (tool.name === "analyze_pdf_visuals") {
           const delta: ToolUsageDelta = {
@@ -490,7 +511,7 @@ export async function executeAuthorizedToolBatch({
     emitEvent({
       type: "tool_result",
       tool: tool.name,
-      input: candidateInput,
+      ...(displayInput ? { input: displayInput } : {}),
       result: buildToolResultPreview(result),
     });
 

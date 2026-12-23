@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { getSessionUser, requireAjax } from "../lib/auth-utils";
 import {
   findConversation,
@@ -230,6 +230,30 @@ export async function POST(req: NextRequest) {
 
 
     // ── Create streaming response ──
+    let streamCompletedSuccessfully = false;
+    let resolveStreamSettled: () => void = () => {};
+    const streamSettled = new Promise<void>((resolve) => {
+      resolveStreamSettled = resolve;
+    });
+    const runMemorySuggestion = () =>
+      suggestMemoriesFromMessage({
+        userId: user.id,
+        conversationId: chatId,
+        projectId: conv.project_id,
+        message: validatedMessage,
+      }).catch((error) => logger.warn({ error, userId: user.id }, "Memory suggestion failed"));
+    let scheduledWithAfter = false;
+    try {
+      after(async () => {
+        await streamSettled;
+        if (!streamCompletedSuccessfully) return;
+        await runMemorySuggestion();
+      });
+      scheduledWithAfter = true;
+    } catch {
+      // Non-request contexts (e.g. direct unit test invocation) fall back below.
+    }
+
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
       async start(controller) {
@@ -419,6 +443,7 @@ export async function POST(req: NextRequest) {
                 baseUrl: trustedAppOrigin,
                 cookieHeader: req.headers.get("cookie") || undefined,
                 activeModel,
+                signal: req.signal,
                 emitEvent: (payload) => controller.enqueue(encodeSseEvent(encoder, payload)),
                 onUsageDelta: (delta) => {
                   totalOutputChars += delta.outputCharsDelta;
@@ -490,16 +515,16 @@ export async function POST(req: NextRequest) {
 
           // Candidate extraction is intentionally non-blocking for correctness:
           // failure never changes or rolls back the delivered chat response.
-          void suggestMemoriesFromMessage({
-            userId: user.id,
-            conversationId: chatId,
-            projectId: conv.project_id,
-            message: validatedMessage,
-          }).catch((error) => logger.warn({ error, userId: user.id }, "Memory suggestion failed"));
+          streamCompletedSuccessfully = true;
+          resolveStreamSettled();
+          if (!scheduledWithAfter) {
+            void runMemorySuggestion();
+          }
 
           controller.enqueue(encodeSseEvent(encoder, { type: "done" }));
           controller.close();
         } catch (err: unknown) {
+          resolveStreamSettled();
           if (spendReserved) {
             await settleChatSpendOnError({
               userId: user.id,
