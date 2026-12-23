@@ -29,11 +29,17 @@ export {
   deleteConversation,
   deleteUserConversations,
   findConversation,
+  getConversationDetailBatch,
   getUserConversations,
   toggleConversationStar,
   touchConversation,
   updateConversationTitle,
+  type ConversationDetailBatch,
   type DBConversation,
+  type DBConversationAttachmentDetail,
+  type DBConversationDetail,
+  type DBConversationListItem,
+  type DBConversationMessageDetail,
 } from "./db/repositories/chats.repository";
 
 export {

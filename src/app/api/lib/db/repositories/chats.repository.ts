@@ -1,4 +1,6 @@
-import { getAll, getDb, getOne, run } from "../client";
+import { decryptContent } from "../../crypto";
+import { getAll, getDb, getOne, mapRows, run } from "../client";
+import type { DBMessage, DBMessageAttachment } from "./messages.repository";
 
 export type DBConversation = {
   id: string;
@@ -12,9 +14,43 @@ export type DBConversation = {
   updated_at: number;
 };
 
-export async function getUserConversations(userId: string): Promise<DBConversation[]> {
-  return getAll<DBConversation>(
-    "SELECT * FROM conversations WHERE user_id = ? ORDER BY updated_at DESC",
+export type DBConversationListItem = Pick<
+  DBConversation,
+  "id" | "project_id" | "title" | "is_starred" | "created_at" | "updated_at"
+>;
+
+export type DBConversationDetail = Pick<
+  DBConversation,
+  "id" | "user_id" | "title" | "is_starred" | "created_at" | "updated_at"
+>;
+
+export type DBConversationMessageDetail = Pick<
+  DBMessage,
+  "id" | "role" | "content" | "tool_use_id" | "created_at"
+>;
+
+export type DBConversationAttachmentDetail = Pick<
+  DBMessageAttachment,
+  "message_id" | "filename" | "mime_type" | "detail" | "encrypted_data" | "byte_size"
+>;
+
+export type ConversationDetailBatch = {
+  conversation: DBConversationDetail;
+  messages: DBConversationMessageDetail[];
+  attachments: DBConversationAttachmentDetail[];
+};
+
+export type ConversationDetailDeps = {
+  getDb?: typeof getDb;
+  decrypt?: typeof decryptContent;
+};
+
+export async function getUserConversations(userId: string): Promise<DBConversationListItem[]> {
+  return getAll<DBConversationListItem>(
+    `SELECT id, project_id, title, is_starred, created_at, updated_at
+     FROM conversations
+     WHERE user_id = ?
+     ORDER BY updated_at DESC`,
     [userId]
   );
 }
@@ -24,6 +60,65 @@ export async function findConversation(id: string, userId: string): Promise<DBCo
     "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
     [id, userId]
   );
+}
+
+/**
+ * Fetches a user-scoped conversation together with its messages and attachments
+ * in a single read transaction using narrow column projections.
+ *
+ * Returns `null` without decrypting attachments if the conversation does not
+ * exist or does not belong to `userId`.
+ */
+export async function getConversationDetailBatch(
+  id: string,
+  userId: string,
+  deps: ConversationDetailDeps = {}
+): Promise<ConversationDetailBatch | null> {
+  const db = await (deps.getDb ?? getDb)();
+  const decrypt = deps.decrypt ?? decryptContent;
+
+  const [convResult, msgResult, attachmentResult] = await db.batch(
+    [
+      {
+        sql: `SELECT id, user_id, title, is_starred, created_at, updated_at
+              FROM conversations
+              WHERE id = ? AND user_id = ?`,
+        args: [id, userId],
+      },
+      {
+        sql: `SELECT m.id, m.role, m.content, m.tool_use_id, m.created_at
+              FROM messages m
+              JOIN conversations c ON m.conversation_id = c.id
+              WHERE m.conversation_id = ? AND c.user_id = ?
+              ORDER BY m.created_at ASC, m.rowid ASC`,
+        args: [id, userId],
+      },
+      {
+        sql: `SELECT a.message_id, a.filename, a.mime_type, a.detail, a.encrypted_data, a.byte_size
+              FROM message_attachments a
+              JOIN conversations c ON a.conversation_id = c.id
+              WHERE a.conversation_id = ? AND c.user_id = ?
+              ORDER BY a.created_at ASC, a.rowid ASC`,
+        args: [id, userId],
+      },
+    ],
+    "read"
+  );
+
+  const conversation = mapRows<DBConversationDetail>(convResult)[0];
+  if (!conversation || conversation.user_id !== userId) {
+    return null;
+  }
+
+  const messages = mapRows<DBConversationMessageDetail>(msgResult);
+  const attachments = mapRows<DBConversationAttachmentDetail>(attachmentResult).map(
+    (attachment) => ({
+      ...attachment,
+      encrypted_data: decrypt(attachment.encrypted_data),
+    })
+  );
+
+  return { conversation, messages, attachments };
 }
 
 export async function createConversation(conv: {

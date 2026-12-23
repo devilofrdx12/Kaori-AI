@@ -2,8 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser, requireAjax } from "../../lib/auth-utils";
 import {
   findConversation,
-  getConversationAttachments,
-  getConversationMessages,
+  getConversationDetailBatch,
   updateConversationTitle,
   toggleConversationStar,
   deleteConversation,
@@ -26,6 +25,16 @@ async function findConversationWithReplicaRetry(id: string, userId: string) {
   return conversation;
 }
 
+async function getConversationDetailWithReplicaRetry(id: string, userId: string) {
+  let detail = await getConversationDetailBatch(id, userId);
+  for (const delayMs of [100, 250]) {
+    if (detail) break;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    detail = await getConversationDetailBatch(id, userId);
+  }
+  return detail;
+}
+
 export async function GET(_req: NextRequest, { params }: Params) {
   try {
     const user = await getSessionUser();
@@ -34,18 +43,15 @@ export async function GET(_req: NextRequest, { params }: Params) {
     }
 
     const { id } = await params;
-    
-    const conv = await findConversationWithReplicaRetry(id, user.id);
+
+    const detail = await getConversationDetailWithReplicaRetry(id, user.id);
 
     // IDOR: return 404 if not owner or not found
-    if (!conv || conv.user_id !== user.id) {
+    if (!detail || detail.conversation.user_id !== user.id) {
       return NextResponse.json({ error: "Chat not found" }, { status: 404 });
     }
 
-    const [storedMessages, attachments] = await Promise.all([
-      getConversationMessages(id, user.id),
-      getConversationAttachments(id, user.id),
-    ]);
+    const { conversation: conv, messages: storedMessages, attachments } = detail;
 
     const attachmentsByMessage = new Map<string, typeof attachments>();
     for (const attachment of attachments) {
