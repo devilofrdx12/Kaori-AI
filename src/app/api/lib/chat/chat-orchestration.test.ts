@@ -9,6 +9,8 @@ import { ACCESS_COOKIE, issueAccessToken } from "../auth-utils";
 import { decryptContent, encryptContent } from "../crypto";
 import { resetDbClient } from "../db/client";
 import { consumeProviderStream } from "./provider-stream";
+import { executeToolCall } from "./tool-executor";
+import { pickSafeToolDisplayInput } from "../chat-helpers";
 
 const REPO_ROOT = path.resolve(process.cwd());
 const CHAT_ID = "11111111-1111-4111-8111-111111111111";
@@ -955,4 +957,62 @@ test("consumeProviderStream cancels upstream reader when SSE error arrives mid-s
     /boom/
   );
   assert.equal(cancelled, true, "Expected upstream reader to be cancelled on mid-stream error");
+});
+
+test("pickSafeToolDisplayInput strips create_document content and invalid URLs while keeping safe metadata", () => {
+  assert.deepEqual(
+    pickSafeToolDisplayInput("create_document", {
+      filename: "spec.md",
+      format: "md",
+      content: "X".repeat(10_000),
+      extraSecret: "should-not-leak",
+    }),
+    { filename: "spec.md", format: "md" }
+  );
+  assert.deepEqual(
+    pickSafeToolDisplayInput("web_search", { query: "nextjs 16", queries: ["a", "b", "c", "d"] }),
+    { query: "nextjs 16", queries: ["a", "b", "c"] }
+  );
+  assert.equal(
+    pickSafeToolDisplayInput("web_fetch", { url: "javascript:alert(1)" }),
+    undefined
+  );
+  assert.deepEqual(
+    pickSafeToolDisplayInput("web_fetch", { url: "https://nextjs.org/blog" }),
+    { url: "https://nextjs.org/blog" }
+  );
+});
+
+test("executeToolCall honors AbortSignal and surfaces non-ok HTTP status from web_search", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      return new Response("<html>Bad Gateway</html>", { status: 502 });
+    }) as typeof fetch;
+
+    const statusReply = await executeToolCall(
+      "web_search",
+      { query: "test" },
+      USER_ID,
+      undefined,
+      { baseUrl: "http://localhost:3000" }
+    );
+    assert.match(statusReply, /HTTP 502/);
+
+    const ac = new AbortController();
+    ac.abort();
+    const abortReply = await executeToolCall(
+      "web_search",
+      { query: "test" },
+      USER_ID,
+      undefined,
+      { baseUrl: "http://localhost:3000", signal: ac.signal }
+    );
+    assert.match(abortReply, /failed/i);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
