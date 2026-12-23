@@ -148,10 +148,9 @@ test("resolveSessionUser propagates database failures instead of swallowing them
     await assert.rejects(
       () =>
         resolveSessionUser(token, {
-          findUserById: async () => {
+          findSessionUserWithToken: async () => {
             throw new Error("TURSO_DOWN");
           },
-          findRefreshTokenById: async () => undefined,
         }),
       /TURSO_DOWN/
     );

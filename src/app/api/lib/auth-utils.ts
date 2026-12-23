@@ -2,7 +2,7 @@ import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { findRefreshTokenById, findUserById } from "./db";
+import { findSessionUserWithToken } from "./db";
 
 function requireServerSecret(name: "JWT_SECRET" | "JWT_REFRESH_SECRET"): string {
   const value = process.env[name];
@@ -137,14 +137,13 @@ export type SessionUser = {
 };
 
 export type SessionLookupDeps = {
-  findUserById: typeof findUserById;
-  findRefreshTokenById: typeof findRefreshTokenById;
+  findSessionUserWithToken: typeof findSessionUserWithToken;
   nowSec?: () => number;
 };
 
 export async function resolveSessionUser(
   token: string | undefined,
-  deps: SessionLookupDeps = { findUserById, findRefreshTokenById }
+  deps: SessionLookupDeps = { findSessionUserWithToken }
 ): Promise<SessionUser | null> {
   if (!token) return null;
 
@@ -162,20 +161,19 @@ export async function resolveSessionUser(
     return null;
   }
 
-  const user = await deps.findUserById(payload.userId);
-  if (!user) return null;
+  const row = await deps.findSessionUserWithToken(payload.userId, payload.sid);
+  if (!row || row.id !== payload.userId) return null;
 
-  if (payload.tv !== Number(user.token_version ?? 0)) {
+  if (payload.tv !== Number(row.token_version ?? 0)) {
     return null;
   }
 
-  const session = await deps.findRefreshTokenById(payload.sid);
   const now = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
-  if (!session || session.user_id !== user.id || session.expires_at < now) {
+  if (row.session_user_id !== row.id || Number(row.session_expires_at) < now) {
     return null;
   }
 
-  return { id: user.id, name: user.name, email: user.email, is_pro: user.is_pro === 1 };
+  return { id: row.id, name: row.name, email: row.email, is_pro: row.is_pro === 1 };
 }
 
 export async function getSessionUser(): Promise<SessionUser | null> {

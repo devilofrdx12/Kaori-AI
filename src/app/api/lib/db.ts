@@ -13,12 +13,14 @@ export { getDb, mapRows, type QueryResultLike } from "./db/client";
 export {
   createUser,
   deleteUserAccount,
+  findSessionUserWithToken,
   findUserByEmail,
   findUserById,
   invalidateUserCredentialsAndSessions,
   markUserEmailVerified,
   updateUserPassword,
   updateUserProStatus,
+  type DBSessionUserWithToken,
   type DBUser,
 } from "./db/repositories/users.repository";
 

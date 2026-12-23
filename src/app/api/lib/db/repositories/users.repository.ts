@@ -23,8 +23,37 @@ export async function findUserByEmail(email: string): Promise<DBUser | undefined
   );
 }
 
+export type DBSessionUserWithToken = {
+  id: string;
+  name: string;
+  email: string;
+  is_pro: number;
+  token_version: number;
+  session_user_id: string;
+  session_expires_at: number;
+};
+
 export async function findUserById(id: string): Promise<DBUser | undefined> {
   return getOne<DBUser>("SELECT * FROM users WHERE id = ?", [id]);
+}
+
+/**
+ * Fetches the minimal session user fields together with the owning refresh
+ * token row in a single narrow JOIN query. Never selects `password_hash` or
+ * unrelated profile columns.
+ */
+export async function findSessionUserWithToken(
+  userId: string,
+  sessionId: string
+): Promise<DBSessionUserWithToken | undefined> {
+  return getOne<DBSessionUserWithToken>(
+    `SELECT u.id, u.name, u.email, u.is_pro, u.token_version,
+            rt.user_id AS session_user_id, rt.expires_at AS session_expires_at
+     FROM users u
+     JOIN refresh_tokens rt ON rt.id = ? AND rt.user_id = u.id
+     WHERE u.id = ?`,
+    [sessionId, userId]
+  );
 }
 
 export async function createUser(user: {
