@@ -11,6 +11,7 @@
     "start": "next start",
     "lint": "eslint",
     "test": "tsx --test \"src/**/*.test.{ts,tsx}\"",
+    "test:live": "tsx scripts/test-live-turso.ts",
     "migrate": "npx tsx scripts/migrate-json-to-sqlite.ts",
     "db:migrate": "npx tsx scripts/db-migrate.ts",
     "db:status": "npx tsx scripts/db-migrate.ts --status",
