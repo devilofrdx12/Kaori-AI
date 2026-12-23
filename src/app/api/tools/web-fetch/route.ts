@@ -4,6 +4,7 @@ import { sanitizeToolResult, scanText } from "../../lib/quartzwall";
 import type { QuartzwallScanResult, QuartzwallVerdict } from "../../lib/quartzwall";
 import { checkToolRateLimit } from "../../lib/rate-limit";
 import { readJsonBodyWithLimit, RequestBodyError } from "../../lib/request-body";
+import { handleApiError } from "../../lib/http";
 import {
   assertPublicHttpUrl,
   fetchPublicHttpUrl,
@@ -264,22 +265,24 @@ function sanitizeToolResultChunked(text: string): string {
 export async function POST(req: NextRequest) {
   try {
     requireAjax(req);
+
+    const user = await getSessionUser();
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rateCheck = await checkToolRateLimit(user.id, user.is_pro);
+    if (!rateCheck.allowed) {
+      return NextResponse.json(
+        { error: "Tool rate limit reached. Please try again shortly.", retryAfterSec: rateCheck.retryAfterSec },
+        { status: 429 }
+      );
+    }
   } catch (err) {
-    if (err instanceof Response) return err;
-    throw err;
-  }
-
-  const user = await getSessionUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const rateCheck = await checkToolRateLimit(user.id, user.is_pro);
-  if (!rateCheck.allowed) {
-    return NextResponse.json(
-      { error: "Tool rate limit reached. Please try again shortly.", retryAfterSec: rateCheck.retryAfterSec },
-      { status: 429 }
-    );
+    return handleApiError(err, {
+      route: "POST /api/tools/web-fetch",
+      fallbackError: "Unable to fetch that page.",
+    });
   }
 
   try {

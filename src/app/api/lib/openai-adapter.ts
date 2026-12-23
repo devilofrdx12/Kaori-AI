@@ -249,9 +249,18 @@ export async function streamOpenAiCompatible({
   extraBody?: Record<string, unknown>;
   signal?: AbortSignal;
 } = {} as any): Promise<Response> {
-  const shouldOmitImageDetail = omitImageDetail ?? (
-    typeof apiUrl === "string" && apiUrl.includes("generativelanguage.googleapis.com")
-  );
+  let isGoogleApiUrl = false;
+  if (typeof apiUrl === "string") {
+    try {
+      const parsedUrl = new URL(apiUrl);
+      isGoogleApiUrl =
+        parsedUrl.protocol === "https:" &&
+        parsedUrl.hostname === "generativelanguage.googleapis.com";
+    } catch {
+      isGoogleApiUrl = false;
+    }
+  }
+  const shouldOmitImageDetail = omitImageDetail ?? isGoogleApiUrl;
   const openAiMessages = convertMessages(messages, {
     omitImageDetail: shouldOmitImageDetail,
   });
@@ -289,14 +298,39 @@ export async function streamOpenAiCompatible({
     ...(extraHeaders || {}),
   };
 
-  const resp = await fetch(apiUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-    signal,
-  });
+  // Apply a startup deadline for connecting and receiving response headers without
+  // cutting off valid long-running streams; still forward client cancellation.
+  const startupController = new AbortController();
+  const startupTimer = setTimeout(
+    () => startupController.abort(new DOMException("Provider connection timed out", "TimeoutError")),
+    45_000
+  );
+  const onClientAbort = () => startupController.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) {
+      startupController.abort(signal.reason);
+    } else {
+      signal.addEventListener("abort", onClientAbort, { once: true });
+    }
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetch(apiUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: startupController.signal,
+    });
+  } catch (err) {
+    signal?.removeEventListener("abort", onClientAbort);
+    throw err;
+  } finally {
+    clearTimeout(startupTimer);
+  }
 
   if (!resp.ok) {
+    signal?.removeEventListener("abort", onClientAbort);
     const errBody = await resp.text();
     let userMsg = `API error (${resp.status})`;
     

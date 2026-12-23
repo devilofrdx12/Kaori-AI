@@ -5,6 +5,7 @@ import { readJsonBodyWithLimit, RequestBodyError } from "../lib/request-body";
 import { reserveChatSpend, refundChatSpend, recordSpend } from "../lib/spend-guard";
 import { resolveSpeechEmotion, sanitizeTextForSpeech } from "../lib/tts-sanitize";
 import { logger } from "../lib/logger";
+import { combineAbortSignals, handleApiError, isTimeoutError } from "../lib/http";
 import { recordUsageEvent } from "../lib/db";
 import {
   buildInteractionsTtsBody,
@@ -12,17 +13,20 @@ import {
   buildTtsUsageMetadata,
   calculateTtsCostUsd,
   canCascadeTtsFallback,
+  createVoiceNegativeCache,
   extractGenerateContentTokenUsage,
   extractInteractionsTokenUsage,
   getTtsModels,
   isGemini38TtsModel,
   resolveRetryAfterSeconds,
+  shouldNegativelyCacheCustomVoice,
   type TtsContentItem,
   type TtsTokenUsage,
 } from "../lib/tts-helpers";
 
 const ALLOWED_VOICES = new Set(["Leda", "Aoede", "Kore", "Zephyr", "Puck", "Charon", "ja-jp-assistant-7"]);
 const TTS_RESERVE_USD = 0.01;
+const customVoiceNegativeCache = createVoiceNegativeCache();
 
 function getDefaultVoiceName(): string {
   const designedVoice = (process.env.KAORI_TTS_VOICE_ID || "").trim();
@@ -191,28 +195,31 @@ async function callLegacyGenerateTts(args: {
 }
 
 export async function POST(req: NextRequest) {
+  let user;
   try {
     requireAjax(req);
+
+    user = await getSessionUser();
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rateCheck = await checkToolRateLimit(user.id, Boolean(user.is_pro));
+    if (!rateCheck.allowed) {
+      const retryAfterSec = Math.max(0, Math.ceil(rateCheck.retryAfterSec));
+      return NextResponse.json(
+        { error: "Rate limit reached. Please wait a moment before playing more audio.", retryAfterSec },
+        {
+          status: 429,
+          headers: { "Retry-After": String(retryAfterSec) },
+        }
+      );
+    }
   } catch (err) {
-    if (err instanceof Response) return err;
-    throw err;
-  }
-
-  const user = await getSessionUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const rateCheck = await checkToolRateLimit(user.id, Boolean(user.is_pro));
-  if (!rateCheck.allowed) {
-    const retryAfterSec = Math.max(0, Math.ceil(rateCheck.retryAfterSec));
-    return NextResponse.json(
-      { error: "Rate limit reached. Please wait a moment before playing more audio.", retryAfterSec },
-      {
-        status: 429,
-        headers: { "Retry-After": String(retryAfterSec) },
-      }
-    );
+    return handleApiError(err, {
+      route: "POST /api/tts",
+      fallbackError: "Unable to process speech request right now.",
+    });
   }
 
   const apiKey = getTtsApiKey();
@@ -271,7 +278,7 @@ export async function POST(req: NextRequest) {
       let result: TtsSynthesizeResult;
 
       if (isGemini38TtsModel(model)) {
-        const candidateVoices = voiceName.startsWith("voice_") ? [voiceName, "Leda"] : [voiceName];
+        const candidateVoices = customVoiceNegativeCache.resolveCandidates(model, voiceName);
 
         result = { ok: false, status: 500, error: "TTS generation failed" };
         for (const candidateVoice of candidateVoices) {
@@ -280,11 +287,23 @@ export async function POST(req: NextRequest) {
             apiKey,
             voice: candidateVoice,
             contentItems,
-            signal: req.signal,
+            signal: combineAbortSignals(req.signal, 30_000),
           });
           if (result.ok) break;
           if ((result.status === 400 || result.status === 404) && candidateVoice.startsWith("voice_")) {
-            logger.warn({ model, status: result.status, userId: user.id }, "Custom Kaori voice unavailable; falling back to Leda");
+            if (shouldNegativelyCacheCustomVoice(result.status, result.error)) {
+              if (customVoiceNegativeCache.markUnavailable(model, candidateVoice)) {
+                logger.warn(
+                  { model, status: result.status, userId: user.id },
+                  "Custom Kaori voice unavailable; caching skip for 10m and falling back to Leda"
+                );
+              }
+            } else {
+              logger.warn(
+                { model, status: result.status, userId: user.id },
+                "Custom Kaori voice returned generic 400; falling back without negative caching"
+              );
+            }
             continue;
           }
           break;
@@ -296,7 +315,7 @@ export async function POST(req: NextRequest) {
           apiKey,
           voice: legacyVoice,
           text: plainScript,
-          signal: req.signal,
+          signal: combineAbortSignals(req.signal, 30_000),
         });
       }
 
@@ -395,9 +414,19 @@ export async function POST(req: NextRequest) {
     if (spendReserved) {
       await refundChatSpend(user.id, Boolean(user.is_pro), TTS_RESERVE_USD).catch(() => {});
     }
-    const message = err instanceof Error ? err.message : "Failed to synthesize speech";
-    const status = /daily spend limit/i.test(message) ? 429 : 500;
+    const message = err instanceof Error ? err.message : "";
+    if (/daily spend limit/i.test(message)) {
+      logger.warn({ userId: user.id }, "POST /api/tts spend limit reached");
+      return NextResponse.json({ error: message }, { status: 429 });
+    }
+    if (isTimeoutError(err)) {
+      logger.warn({ err, userId: user.id }, "POST /api/tts upstream timeout");
+      return NextResponse.json(
+        { error: "TTS provider timed out. Please try again." },
+        { status: 504 }
+      );
+    }
     logger.error({ err, userId: user.id }, "POST /api/tts error");
-    return NextResponse.json({ error: message }, { status });
+    return NextResponse.json({ error: "Failed to synthesize speech" }, { status: 500 });
   }
 }

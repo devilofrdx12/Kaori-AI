@@ -7,6 +7,8 @@ import {
   buildTtsUsageMetadata,
   calculateTtsCostUsd,
   canCascadeTtsFallback,
+  createVoiceNegativeCache,
+  CUSTOM_VOICE_NEGATIVE_CACHE_TTL_MS,
   DEFAULT_FALLBACK_TTS_MODEL,
   DEFAULT_PRIMARY_TTS_MODEL,
   estimateTtsCostUsd,
@@ -17,6 +19,7 @@ import {
   LEGACY_FALLBACK_TTS_MODEL,
   parseRetryAfterSeconds,
   resolveRetryAfterSeconds,
+  shouldNegativelyCacheCustomVoice,
 } from "./tts-helpers";
 
 test("getTtsModels defaults to flash-lite primary for both initial and continuation chunks", () => {
@@ -433,4 +436,52 @@ test("buildTtsUsageMetadata formats telemetry metadata for both real and estimat
     outputTokens: null,
     totalTokens: null,
   });
+});
+
+test("createVoiceNegativeCache skips custom voice for 10m after 404, logs once per window, and retries after expiry", () => {
+  const cache = createVoiceNegativeCache(CUSTOM_VOICE_NEGATIVE_CACHE_TTL_MS);
+  const model = "gemini-3.8-flash-lite-tts";
+  const customVoice = "voice_kaori_custom";
+  const t0 = 1_700_000_000_000;
+
+  // First call tries custom voice then fallback Leda.
+  assert.deepEqual(cache.resolveCandidates(model, customVoice, t0), [customVoice, "Leda"]);
+  assert.equal(cache.isSkipped(model, customVoice, t0), false);
+
+  // 404 marks unavailable and tells caller to log once.
+  assert.equal(cache.markUnavailable(model, customVoice, t0), true);
+
+  // Within the 10-minute window: skips custom voice straight to Leda, does not log again.
+  assert.equal(cache.isSkipped(model, customVoice, t0 + 60_000), true);
+  assert.deepEqual(cache.resolveCandidates(model, customVoice, t0 + 60_000), ["Leda"]);
+  assert.equal(cache.markUnavailable(model, customVoice, t0 + 60_000), false);
+
+  // Preset voices and other models are unaffected.
+  assert.deepEqual(cache.resolveCandidates(model, "Leda", t0 + 60_000), ["Leda"]);
+  assert.deepEqual(
+    cache.resolveCandidates("gemini-3.8-flash-tts", customVoice, t0 + 60_000),
+    [customVoice, "Leda"]
+  );
+
+  // At/after the 10-minute window: tries custom voice again and logs once if it 404s again.
+  const tAfter = t0 + CUSTOM_VOICE_NEGATIVE_CACHE_TTL_MS;
+  assert.equal(cache.isSkipped(model, customVoice, tAfter), false);
+  assert.deepEqual(cache.resolveCandidates(model, customVoice, tAfter), [customVoice, "Leda"]);
+  assert.equal(cache.markUnavailable(model, customVoice, tAfter), true);
+});
+
+test("shouldNegativelyCacheCustomVoice triggers on 404 or explicit invalid voice/model 400, never generic 400", () => {
+  assert.equal(shouldNegativelyCacheCustomVoice(404, "Not found"), true);
+  assert.equal(shouldNegativelyCacheCustomVoice(404, undefined), true);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Voice 'voice_abc' not found"), true);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Invalid model specified for TTS"), true);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Unsupported voice name"), true);
+
+  // Generic / unrelated 400s must NOT disable the custom voice.
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Bad request"), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, "Text exceeds maximum length"), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, ""), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(400, undefined), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(500, "Voice not found"), false);
+  assert.equal(shouldNegativelyCacheCustomVoice(429, "Quota exceeded"), false);
 });

@@ -8,6 +8,7 @@ import {
   getSessionUser,
   verifyOAuthState,
 } from "../../../lib/auth-utils";
+import { logger } from "../../../lib/logger";
 
 export async function GET(req: NextRequest) {
   const url = new URL(req.url);
@@ -27,8 +28,7 @@ export async function GET(req: NextRequest) {
   }
 
   const stateUserId = verifyOAuthState("spotify", state, req.cookies.get(stateCookie)?.value);
-  const user = await getSessionUser();
-  if (!stateUserId || !user || user.id !== stateUserId) {
+  if (!stateUserId) {
     const response = NextResponse.redirect(buildTrustedAppUrl("/?error=spotify_state_invalid", req));
     response.cookies.delete(stateCookie);
     return response;
@@ -43,6 +43,13 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    const user = await getSessionUser();
+    if (!user || user.id !== stateUserId) {
+      const response = NextResponse.redirect(buildTrustedAppUrl("/?error=spotify_state_invalid", req));
+      response.cookies.delete(stateCookie);
+      return response;
+    }
+
     const authHeader = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
     const tokenRes = await fetch("https://accounts.spotify.com/api/token", {
       method: "POST",
@@ -55,12 +62,13 @@ export async function GET(req: NextRequest) {
         redirect_uri: redirectUri,
         grant_type: "authorization_code",
       }),
+      signal: AbortSignal.timeout(10_000),
     });
 
     const data = await tokenRes.json();
 
     if (!tokenRes.ok) {
-      console.error("Spotify OAuth token exchange failed", { status: tokenRes.status });
+      logger.error({ status: tokenRes.status }, "Spotify OAuth token exchange failed");
       const response = NextResponse.redirect(buildTrustedAppUrl("/?error=spotify_token_failed", req));
       response.cookies.delete(stateCookie);
       return response;
@@ -80,7 +88,7 @@ export async function GET(req: NextRequest) {
     response.cookies.delete(stateCookie);
     return response;
   } catch (err) {
-    console.error("Spotify token exchange failed:", err);
+    logger.error({ err }, "Spotify token exchange failed");
     const response = NextResponse.redirect(buildTrustedAppUrl("/?error=spotify_internal_error", req));
     response.cookies.delete(stateCookie);
     return response;

@@ -15,8 +15,8 @@ import {
 import {
   KaoriContentBlock,
   KaoriMessage,
-  KaoriTool,
 } from "../lib/core-types";
+import { handleApiError } from "../lib/http";
 import { streamGroqChatCompletion } from "../lib/groq";
 import { streamGeminiChatCompletion } from "../lib/gemini";
 import { buildSystemPrompt } from "../lib/system-prompt";
@@ -479,9 +479,12 @@ async function executeToolCall(
         ? toolInput.query.trim()
         : "Analyze the visuals, charts, graphs, tables, and diagrams in this PDF.";
 
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(pdfVisionModel)}:generateContent?key=${apiKey}`, {
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(pdfVisionModel)}:generateContent`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
         body: JSON.stringify({
           contents: [{
             parts: [
@@ -565,22 +568,19 @@ async function executeToolCall(
 }
 
 export async function POST(req: NextRequest) {
+  let userId: string | undefined;
   try {
     requireAjax(req);
-  } catch (err) {
-    if (err instanceof Response) return err;
-    throw err;
-  }
 
-  const user = await getSessionUser();
-  if (!user) {
-    return new Response(JSON.stringify({ error: "Unauthorized" }), {
-      status: 401,
-      headers: { "Content-Type": "application/json" },
-    });
-  }
+    const user = await getSessionUser();
+    if (!user) {
+      return new Response(JSON.stringify({ error: "Unauthorized" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    userId = user.id;
 
-  try {
     let requestBody: Record<string, unknown>;
     try {
       requestBody = await readJsonBodyWithLimit(req, MAX_CHAT_REQUEST_BYTES);
@@ -1895,10 +1895,10 @@ export async function POST(req: NextRequest) {
       },
     });
   } catch (err) {
-    logger.error({ err, userId: user.id }, "POST /api/chat error");
-    return new Response(
-      JSON.stringify({ error: "Internal server error" }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
-    );
+    return handleApiError(err, {
+      route: "POST /api/chat",
+      userId,
+      fallbackError: "Internal server error",
+    });
   }
 }

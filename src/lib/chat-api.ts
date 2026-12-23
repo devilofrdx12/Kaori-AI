@@ -1,5 +1,6 @@
 import { UploadFile, type ChatFeatureMode, type ThinkingCap } from "@/components/types";
 import type { ActionProposal } from "@/components/action-passport";
+import { silentRefresh } from "@/lib/auth-refresh";
 
 export type ChatThreadSummary = {
   id: string;
@@ -18,19 +19,6 @@ const AJAX_HEADERS: HeadersInit = {
 
 const MAX_RECONNECT_WAIT_MS = 90_000;
 const MAX_RECONNECT_ATTEMPTS = 3;
-
-async function silentRefresh(): Promise<boolean> {
-  try {
-    const res = await fetch("/api/auth/refresh", {
-      method: "POST",
-      credentials: "include",
-      headers: AJAX_HEADERS,
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
 
 export class StreamInterruptedError extends Error {
   constructor(message = "Stream connection closed prematurely") {

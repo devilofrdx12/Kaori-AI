@@ -4,11 +4,19 @@ import { createStructuredMemory, listManagedMemories } from "../lib/memory/servi
 import { memoryDto } from "../lib/memory-dto";
 import { readJsonBodyWithLimit, RequestBodyError } from "../lib/request-body";
 import { InputValidationError, validateMemoryInput } from "../lib/validation";
+import { handleApiError } from "../lib/http";
 
 export async function GET() {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  return NextResponse.json((await listManagedMemories(user.id)).map(memoryDto));
+  try {
+    const user = await getSessionUser();
+    if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json((await listManagedMemories(user.id)).map(memoryDto));
+  } catch (error) {
+    return handleApiError(error, {
+      route: "GET /api/memories",
+      fallbackError: "Unable to load memories right now.",
+    });
+  }
 }
 
 export async function POST(req: NextRequest) {

@@ -30,20 +30,9 @@ export type MemorySettings = {
   autoSavePreferences: boolean;
 };
 
-const HEADERS = { "X-Requested-With": "XMLHttpRequest" };
+import { silentRefresh } from "@/lib/auth-refresh";
 
-async function silentRefresh(): Promise<boolean> {
-  try {
-    const res = await fetch("/api/auth/refresh", {
-      method: "POST",
-      credentials: "include",
-      headers: HEADERS,
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
+const HEADERS = { "X-Requested-With": "XMLHttpRequest" };
 
 async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   let response = await fetch(url, { ...init, credentials: "include", cache: "no-store" });

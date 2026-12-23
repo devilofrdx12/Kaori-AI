@@ -86,6 +86,7 @@ export async function GET(req: NextRequest) {
         grant_type: "authorization_code",
         redirect_uri: redirectUri,
       }),
+      signal: AbortSignal.timeout(10_000),
     });
 
     const tokenData = await tokenRes.json();
@@ -103,6 +104,7 @@ export async function GET(req: NextRequest) {
       headers: {
         Authorization: `Bearer ${tokenData.access_token}`,
       },
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!userProfileRes.ok) {

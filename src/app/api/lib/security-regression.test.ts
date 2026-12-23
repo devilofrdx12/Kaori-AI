@@ -346,6 +346,29 @@ async function withMockedTursoAndSession<T>(
         );
       }
 
+      if (/FROM users u\s+JOIN refresh_tokens rt ON rt\.id = \? AND rt\.user_id = u\.id/i.test(sql)) {
+        return tursoCursorResponse(
+          [
+            { name: "id", decltype: "TEXT" },
+            { name: "name", decltype: "TEXT" },
+            { name: "email", decltype: "TEXT" },
+            { name: "is_pro", decltype: "INTEGER" },
+            { name: "token_version", decltype: "INTEGER" },
+            { name: "session_user_id", decltype: "TEXT" },
+            { name: "session_expires_at", decltype: "INTEGER" },
+          ],
+          [[
+            { type: "text", value: userId },
+            { type: "text", value: "Sec User" },
+            { type: "text", value: "sec@example.com" },
+            { type: "integer", value: "0" },
+            { type: "integer", value: String(tv) },
+            { type: "text", value: userId },
+            { type: "integer", value: String(Math.floor(Date.now() / 1000) + 3600) },
+          ]]
+        );
+      }
+
       if (/SELECT \* FROM users WHERE id = \?/i.test(sql)) {
         return tursoCursorResponse(
           [
@@ -558,32 +581,31 @@ test("SEC-REGRESSION #3: auth-utils uses SameSite=Lax cookies and strictly requi
   });
 
   const secret = process.env.JWT_SECRET!;
-  const mockUser = {
+  const mockSessionRow = {
     id: "u1",
     name: "Alice",
     email: "alice@example.com",
-    password_hash: "x",
-    email_verified: 1,
-    token_version: 3,
-    relationship_xp: 0,
-    daily_spend_usd: 0,
-    spend_reset_date: 0,
-    briefing_cache: null,
-    briefing_generated_at: null,
     is_pro: 0,
-    created_at: 0,
-  };
-  const mockSession = {
-    id: "s1",
-    user_id: "u1",
-    token_hash: "h",
-    expires_at: 2000,
+    token_version: 3,
+    session_user_id: "u1",
+    session_expires_at: 2000,
   };
   const deps = {
-    findUserById: async (id: string) => (id === "u1" ? mockUser : undefined),
-    findRefreshTokenById: async (sid: string) => (sid === "s1" ? mockSession : undefined),
+    findSessionUserWithToken: async (userId: string, sessionId: string) =>
+      userId === "u1" && sessionId === "s1" ? mockSessionRow : undefined,
     nowSec: () => 1000,
   };
+
+  // Narrow projection guard: findSessionUserWithToken must never select * or password_hash
+  const usersRepoSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/app/api/lib/db/repositories/users.repository.ts"),
+    "utf8"
+  );
+  const joinFn = usersRepoSrc.match(/export async function findSessionUserWithToken[\s\S]*?\);/);
+  assert.ok(joinFn, "findSessionUserWithToken should exist");
+  assert.equal(joinFn[0].includes("SELECT *"), false);
+  assert.equal(joinFn[0].includes("password_hash"), false);
+  assert.ok(joinFn[0].includes("JOIN refresh_tokens rt ON rt.id = ? AND rt.user_id = u.id"));
 
   // Omitted tv or sid must be rejected even with valid signature
   const missingTv = jwt.sign({ userId: "u1", email: "alice@example.com", sid: "s1" }, secret, { expiresIn: "15m" });
@@ -592,24 +614,73 @@ test("SEC-REGRESSION #3: auth-utils uses SameSite=Lax cookies and strictly requi
   const missingSid = jwt.sign({ userId: "u1", email: "alice@example.com", tv: 3 }, secret, { expiresIn: "15m" });
   assert.equal(await resolveSessionUser(missingSid, deps), null);
 
+  const valid = issueAccessToken("u1", "alice@example.com", "s1", 3);
+  const resolved = await resolveSessionUser(valid, deps);
+  assert.deepEqual(resolved, { id: "u1", name: "Alice", email: "alice@example.com", is_pro: false });
+
+  // Revoked / missing session
+  assert.equal(
+    await resolveSessionUser(issueAccessToken("u1", "alice@example.com", "revoked-sid", 3), deps),
+    null
+  );
+
+  // Deleted user
+  assert.equal(
+    await resolveSessionUser(issueAccessToken("deleted-user", "gone@example.com", "s1", 3), deps),
+    null
+  );
+
+  // token_version mismatch
   const staleTv = issueAccessToken("u1", "alice@example.com", "s1", 2);
   assert.equal(await resolveSessionUser(staleTv, deps), null);
 
-  const expiredSid = issueAccessToken("u1", "alice@example.com", "s1", 3);
-  assert.equal(await resolveSessionUser(expiredSid, { ...deps, nowSec: () => 3000 }), null);
+  // Expired session
+  assert.equal(await resolveSessionUser(valid, { ...deps, nowSec: () => 3000 }), null);
 
-  const wrongUserSid = issueAccessToken("u1", "alice@example.com", "s1", 3);
+  // Null / undefined / non-finite expiry must fail closed even when nowSec is 0
   assert.equal(
-    await resolveSessionUser(wrongUserSid, {
+    await resolveSessionUser(valid, {
       ...deps,
-      findRefreshTokenById: async () => ({ ...mockSession, user_id: "u2" }),
+      nowSec: () => 0,
+      findSessionUserWithToken: async () => ({
+        ...mockSessionRow,
+        session_expires_at: null as unknown as number,
+      }),
+    }),
+    null
+  );
+  assert.equal(
+    await resolveSessionUser(valid, {
+      ...deps,
+      nowSec: () => 0,
+      findSessionUserWithToken: async () => ({
+        ...mockSessionRow,
+        session_expires_at: undefined as unknown as number,
+      }),
     }),
     null
   );
 
-  const valid = issueAccessToken("u1", "alice@example.com", "s1", 3);
-  const resolved = await resolveSessionUser(valid, deps);
-  assert.deepEqual(resolved, { id: "u1", name: "Alice", email: "alice@example.com", is_pro: false });
+  // Session belonging to a different user
+  assert.equal(
+    await resolveSessionUser(valid, {
+      ...deps,
+      findSessionUserWithToken: async () => ({ ...mockSessionRow, session_user_id: "u2" }),
+    }),
+    null
+  );
+
+  // DB failure must reject (routes map to 500), never return null (401)
+  await assert.rejects(
+    () =>
+      resolveSessionUser(valid, {
+        ...deps,
+        findSessionUserWithToken: async () => {
+          throw new Error("DB_UNAVAILABLE");
+        },
+      }),
+    /DB_UNAVAILABLE/
+  );
 });
 
 test("SEC-REGRESSION #4: web-search safely unwraps DuckDuckGo URLs and preserves 3rd distinct query", async () => {

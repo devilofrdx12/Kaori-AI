@@ -411,3 +411,70 @@ export function buildTtsUsageMetadata(args: {
       : {}),
   };
 }
+
+export const CUSTOM_VOICE_NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const INVALID_VOICE_OR_MODEL_400_RE =
+  /\b(?:voice|model)\b.{0,40}\b(?:not found|invalid|unsupported|unknown|unavailable|does not exist)\b|\b(?:not found|invalid|unsupported|unknown|unavailable)\b.{0,40}\b(?:voice|model)\b/i;
+
+/**
+ * Returns true only when a custom voice failure indicates the voice/model
+ * itself is missing or invalid (HTTP 404, or HTTP 400 explicitly naming an
+ * invalid/unknown/unsupported voice or model). Generic 400s must NOT disable it.
+ */
+export function shouldNegativelyCacheCustomVoice(
+  status: number,
+  errorMessage?: string | null
+): boolean {
+  if (status === 404) return true;
+  if (status === 400 && typeof errorMessage === "string") {
+    return INVALID_VOICE_OR_MODEL_400_RE.test(errorMessage);
+  }
+  return false;
+}
+
+export type VoiceNegativeCache = {
+  isSkipped(model: string, voice: string, nowMs?: number): boolean;
+  /**
+   * Marks `(model, voice)` unavailable for `ttlMs`.
+   * Returns `true` only once per cache window so callers log once per window.
+   */
+  markUnavailable(model: string, voice: string, nowMs?: number): boolean;
+  resolveCandidates(model: string, voice: string, nowMs?: number): string[];
+};
+
+export function createVoiceNegativeCache(
+  ttlMs = CUSTOM_VOICE_NEGATIVE_CACHE_TTL_MS
+): VoiceNegativeCache {
+  const entries = new Map<string, number>();
+  const keyFor = (model: string, voice: string) => `${model}::${voice}`;
+
+  const isSkipped = (model: string, voice: string, nowMs = Date.now()): boolean => {
+    const key = keyFor(model, voice);
+    const expiresAt = entries.get(key);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= nowMs) {
+      entries.delete(key);
+      return false;
+    }
+    return true;
+  };
+
+  const markUnavailable = (model: string, voice: string, nowMs = Date.now()): boolean => {
+    const key = keyFor(model, voice);
+    const existing = entries.get(key);
+    if (existing !== undefined && existing > nowMs) {
+      return false;
+    }
+    entries.set(key, nowMs + ttlMs);
+    return true;
+  };
+
+  const resolveCandidates = (model: string, voice: string, nowMs = Date.now()): string[] => {
+    if (!voice.startsWith("voice_")) return [voice];
+    if (isSkipped(model, voice, nowMs)) return ["Leda"];
+    return [voice, "Leda"];
+  };
+
+  return { isSkipped, markUnavailable, resolveCandidates };
+}

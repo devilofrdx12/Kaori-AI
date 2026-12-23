@@ -572,7 +572,10 @@ test("streamGroqChatCompletion: forwards toolChoice and signal", async () => {
     });
 
     assert.equal(capturedBody.tool_choice, "none");
-    assert.equal(capturedSignal, controller.signal);
+    assert.ok(capturedSignal, "Expected AbortSignal to be forwarded to fetch");
+    assert.equal(capturedSignal.aborted, false);
+    controller.abort();
+    assert.equal(capturedSignal.aborted, true);
   } finally {
     globalThis.fetch = origFetch;
     if (origKey === undefined) delete process.env.GROQ_API_KEY;

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser } from "../../lib/auth-utils";
 import { checkToolRateLimit } from "../../lib/rate-limit";
 import { logger } from "../../lib/logger";
+import { handleApiError } from "../../lib/http";
 import {
   assertPublicHttpUrl,
   fetchPublicHttpUrl,
@@ -18,13 +19,21 @@ const ALLOWED_IMAGE_TYPES = new Set([
 ]);
 
 export async function GET(req: NextRequest) {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  let user;
+  try {
+    user = await getSessionUser();
+    if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  // Rate limit image proxy requests to prevent scraping abuse
-  const rateCheck = await checkToolRateLimit(user.id, Boolean(user.is_pro));
-  if (!rateCheck.allowed) {
-    return NextResponse.json({ error: "Too many image requests" }, { status: 429 });
+    // Rate limit image proxy requests to prevent scraping abuse
+    const rateCheck = await checkToolRateLimit(user.id, Boolean(user.is_pro));
+    if (!rateCheck.allowed) {
+      return NextResponse.json({ error: "Too many image requests" }, { status: 429 });
+    }
+  } catch (err) {
+    return handleApiError(err, {
+      route: "GET /api/tools/image-proxy",
+      fallbackError: "Unable to load image right now.",
+    });
   }
 
   try {
