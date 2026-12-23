@@ -147,20 +147,27 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-    participant C as Client (chat-api.ts)
+    participant C as Client (auth-refresh.ts)
     participant A as API Route
     participant R as POST /api/auth/refresh
-    participant DB as Turso (refresh_tokens)
+    participant DB as Turso (refresh_tokens + rotations)
 
     C->>A: Request with kaori_access cookie (15m TTL)
     A-->>C: 401 Unauthorized (expired)
-    C->>R: POST /api/auth/refresh (kaori_refresh, 7d TTL)
+    C->>R: Single-flight POST /api/auth/refresh (kaori_refresh, 7d TTL)
     R->>DB: Lookup hashed token + verify user
-    R->>DB: Atomic consumeRefreshToken (single-use)
-    R->>DB: Insert new rotated refresh token
-    R-->>C: Set-Cookie (new access + refresh)
-    C->>A: Retry original request
-    A-->>C: 200 OK / SSE Stream
+    R->>DB: Atomic batch: claim ledger row, insert new token, delete old, purge expired
+    alt Winning request
+        R-->>C: 200 Set-Cookie (new access + refresh)
+        C->>A: Retry original request
+        A-->>C: 200 OK / SSE Stream
+    else Concurrent retry within 30s grace window
+        R-->>C: 401 REFRESH_CONFLICT (cookies preserved)
+        C->>A: Verify session via GET /api/auth/me
+    else Replay after grace window expired
+        R->>DB: Revoke all user sessions & ledger rows
+        R-->>C: 401 (cookies cleared)
+    end
 ```
 
 ---
@@ -173,12 +180,12 @@ sequenceDiagram
 | **UI & State** | React `19.2.4`, TypeScript `5`, Tailwind CSS `4`, Framer Motion, Lucide Icons |
 | **Rendering** | `react-markdown`, `remark-gfm`, `remark-math`, `rehype-raw`, `rehype-sanitize`, `rehype-highlight`, `katex`, `react-virtuoso` |
 | **Avatar & Motion** | `pixi.js`, `pixi-live2d-display`, `@pixi/unsafe-eval` |
-| **Database** | Turso / libSQL (`@tursodatabase/serverless`) |
+| **Database** | Turso / libSQL (`@tursodatabase/serverless` `1.4.1`) |
 | **Auth & Crypto** | `jsonwebtoken`, `bcryptjs`, Node `crypto` (AES-256-GCM, HMAC-SHA256) |
 | **Email** | `nodemailer` (SMTP OTP & password reset) |
 | **Documents** | `pdf-parse`, `pdfmake`, `docx`, `jszip`, `marked` |
 | **Networking & Logs** | `undici`, `pino`, `pino-pretty` |
-| **Testing & Tooling** | Node test runner via `tsx --test` (23 suites), ESLint 9, TypeScript compiler |
+| **Testing & Tooling** | Node test runner via `tsx --test` (auto-discovered `src/**/*.test.{ts,tsx}`, 305 tests), opt-in live Turso contract suite (`npm run test:live`), ESLint 9, TypeScript compiler |
 
 ---
 
@@ -188,10 +195,13 @@ sequenceDiagram
 ├── db/
 │   └── schema.sql                 # Full Turso/libSQL schema & indexes (v9)
 ├── scripts/
-│   ├── backup-db.ts               # Database backup utility
+│   ├── backup-db.ts               # Legacy backup stub (use db:export or Turso CLI/dashboard)
 │   ├── benchmark-quartzwall.ts    # QuartzWall latency/accuracy benchmark
+│   ├── db-migrate.ts              # Versioned migration CLI (status, dry-run, apply, unlock)
+│   ├── export-db.ts               # Read-only full Turso exporter (JSON + SQL + count check)
 │   ├── migrate-json-to-sqlite.ts  # Legacy JSON-to-SQLite migration script
-│   └── patch-braces.js            # Postinstall patch
+│   ├── patch-braces.js            # Postinstall patch
+│   └── test-live-turso.ts         # Opt-in live Turso batch contract suite (test hosts only)
 ├── .github/workflows/
 │   └── ci.yml                     # Node 24 CI pipeline (lint, tsc, test, audit, build)
 └── src/
@@ -202,8 +212,10 @@ sequenceDiagram
     │   │   ├── chat/              # Main SSE chat, tool loop, and Model Council endpoint
     │   │   ├── chats/             # Conversation CRUD & history
     │   │   ├── download/[id]/     # Generated document download
-    │   │   ├── health/            # DB health probe
-    │   │   ├── lib/               # Server utilities (db, auth, providers, memory, quartzwall, tts, pdf, validation)
+    │   │   ├── health/            # DB & migration health probe ({ status, migrations: { upToDate } })
+    │   │   ├── lib/               # Server utilities (auth, providers, memory, quartzwall, tts, pdf, validation)
+    │   │   │   ├── db/            # Lightweight client, query tracer, exporter, versioned migrations, domain repositories
+    │   │   │   └── http/          # Shared ApiError, handleApiError, request IDs, AbortSignal helpers, withApiHandler
     │   │   ├── memories/          # Memory CRUD, export, and import
     │   │   ├── memory-settings/   # Per-user memory preferences
     │   │   ├── projects/          # Projects CRUD & instructions
@@ -216,7 +228,7 @@ sequenceDiagram
     │   └── layout.tsx, page.tsx, globals.css, hljs-theme.css
     ├── components/                # Chat UI, settings modal, projects workspace, markdown, model selector, Pomodoro
     ├── hooks/                     # Voice playback hook (`use-kaori-voice`) & network status hook
-    └── lib/                       # Client API clients (`chat-api`, `workspace-api`), IndexedDB voice cache, email service
+    └── lib/                       # Client API clients (`chat-api`, `workspace-api`), single-flight `auth-refresh`, IndexedDB voice cache, email service
 ```
 
 ---
@@ -234,7 +246,7 @@ sequenceDiagram
 | **Tools** | `POST /api/tools/web-search`, `web-fetch` · `GET /api/tools/image-proxy` | SSRF-guarded search, fetch, and image proxy |
 | **Voice & Docs** | `POST /api/tts` · `GET /api/download/[id]` | Gemini TTS synthesis and PDF/DOCX downloads |
 | **QuartzWall** | `GET /api/quartzwall/events`, `stats` | Security event stream & summary metrics |
-| **User & Ops** | `GET/DELETE /api/user` · `POST /api/user/pro` · `GET/DELETE /api/user/sessions` · `GET /api/user/usage` · `GET /api/health` | Account, Pro status, sessions, usage metrics, health check |
+| **User & Ops** | `GET/DELETE /api/user` · `POST /api/user/pro` · `GET/DELETE /api/user/sessions` · `GET /api/user/usage` · `GET /api/health` | Account, Pro status, sessions, usage metrics, DB + migration health check (`503` if pending/down) |
 
 ---
 
@@ -242,7 +254,8 @@ sequenceDiagram
 
 - **HTTP Security Headers (`next.config.ts`):** Strict CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `COOP`/`CORP: same-origin`, `HSTS` (production), and `Cache-Control: private, no-store` on `/api/*`.
 - **Encryption at Rest:** Message contents and stored OAuth tokens use **AES-256-GCM** (`src/app/api/lib/crypto.ts`); refresh tokens and password-reset OTPs are stored as **HMAC-SHA256** hashes.
-- **CSRF & OAuth Protection:** Mutating endpoints enforce `X-Requested-With: XMLHttpRequest` (`requireAjax`), cookies are `HttpOnly` + `SameSite=Lax` + `Secure` (prod), and OAuth flows verify HMAC-signed state cookies using constant-time comparison.
+- **CSRF, Session & OAuth Protection:** Mutating endpoints enforce `X-Requested-With: XMLHttpRequest` (`requireAjax`), cookies are `HttpOnly` + `SameSite=Lax` + `Secure` (prod), session lookup runs as a single narrow `users JOIN refresh_tokens` query with fail-closed `session_expires_at` validation and DB-error propagation (`500`, never `401`), refresh rotation is atomic with a 30s grace window (`refresh_token_rotations`) and unified single-flight client coordination (`src/lib/auth-refresh.ts`), and OAuth flows verify HMAC-signed state cookies using constant-time comparison.
+- **API Reliability & Outbound Timeouts:** Shared HTTP error mapping (`src/app/api/lib/http/`), `x-goog-api-key` header auth (no `?key=` URL query strings), outbound request deadlines on OAuth/TTS/provider startup, and a 10m per-instance negative cache for missing custom TTS voices (`404` or explicit invalid voice/model `400`).
 - **SSRF & Payload Hardening:** `web-fetch` and `image-proxy` validate targets against private/internal IPs and metadata hosts via `src/app/api/lib/url-safety.ts` (optional `ALLOWED_FETCH_HOSTS` allowlist). Request JSON bodies are byte-capped via `readJsonBodyWithLimit()`.
 - **Rate Limiting & Spend Guard:** Persistent Turso-backed rate limiters (`auth`, `chat`, `heavy_chat`, `tool`, `password_reset`) and atomic daily USD spend reservation (`src/app/api/lib/spend-guard.ts`).
 
@@ -252,10 +265,11 @@ sequenceDiagram
 
 Defined in `db/schema.sql` (Turso/libSQL with foreign keys enabled):
 
-- **Active core tables:** `users`, `refresh_tokens`, `password_reset_tokens`, `projects`, `conversations`, `messages`, `message_attachments`, `user_memories`, `memory_settings`, `memory_events`, `oauth_tokens`, `rate_limits`, `usage_events`, `quartzwall_events`, `documents`.
+- **Active core tables:** `users`, `refresh_tokens`, `refresh_token_rotations`, `password_reset_tokens`, `projects`, `conversations`, `messages`, `message_attachments`, `user_memories`, `memory_settings`, `memory_events`, `oauth_tokens`, `rate_limits`, `usage_events`, `quartzwall_events`, `documents`.
+- **Migration tracking tables:** `schema_migrations`, `schema_migration_lock`.
 - **Schema-reserved (planned) tables:** `scheduled_tasks`, `monitors`, `prompt_templates`, `study_sessions`, `tasks`, `snippets`.
 
-> **Note:** `src/app/api/lib/db.ts` currently runs `db/schema.sql` and additive `ALTER TABLE` checks automatically on the first database access per process. Moving DDL to a dedicated deploy-time migration script is a recommended next step for faster cold starts.
+> **Migrations:** Request-path `getDb()` (`src/app/api/lib/db/client.ts`) executes **no DDL and no filesystem reads**; it also retries single-statement read-only `SELECT` / `WITH ... SELECT` queries once on transient Turso HTTP errors (never writes or `RETURNING`). Ordered, checksum-verified migrations live under `src/app/api/lib/db/migrations/` (`001_baseline`, `002_refresh_grace_window`) and are run explicitly via `npm run db:migrate` after backing up with `npm run db:export`. `GET /api/health` checks pending migrations read-only (cached ~60s) and returns `503` if any are pending.
 
 ---
 
@@ -358,9 +372,16 @@ npm run start
 | `npm run build` | Create production build |
 | `npm run start` | Serve production build |
 | `npm run lint` | Run ESLint |
-| `npm test` | Run all 23 unit, security, routing, TTS, and regression test suites via `tsx --test` |
+| `npm test` | Auto-discover and run all `src/**/*.test.{ts,tsx}` suites via `tsx --test` (`305` tests) |
+| `npm run test:live` | Opt-in live Turso batch contract & integration suite (refuses non-`test` hostnames; excluded from CI) |
+| `npm run db:status` | Read-only check of applied vs. pending versioned migrations (exits `2` when pending) |
+| `npm run db:migrate` | Apply pending versioned migrations (supports `--dry-run`; requires hostname confirmation) |
+| `npm run db:unlock` | Release a stuck `schema_migration_lock` (requires hostname confirmation) |
+| `npm run db:export` | Read-only full export (`SELECT` only) to gitignored `backups/` (JSON + SQL + row-count verification) |
 | `npm run migrate` | Run legacy JSON-to-SQLite migration (`scripts/migrate-json-to-sqlite.ts`) |
-| `npm run backup` | Back up database (`scripts/backup-db.ts`) |
+| `npm run backup` | Legacy stub printing a Turso dashboard/CLI reminder (use `npm run db:export` instead) |
+
+Set `KAORI_QUERY_TRACE=1` locally to enable zero-overhead (when unset) per-request DB statement and wave tracing (`src/app/api/lib/db/query-trace.ts`).
 
 ### CI Pipeline (`.github/workflows/ci.yml`)
 
