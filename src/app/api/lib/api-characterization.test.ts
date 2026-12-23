@@ -110,13 +110,18 @@ test("no server-side route embeds GOOGLE_GENERATIVE_AI_KEY in a URL query string
     path.join(REPO_ROOT, "src/app/api/chat/route.ts"),
     "utf8"
   );
+  const toolExecSrc = fs.readFileSync(
+    path.join(REPO_ROOT, "src/app/api/lib/chat/tool-executor.ts"),
+    "utf8"
+  );
   const memorySvcSrc = fs.readFileSync(
     path.join(REPO_ROOT, "src/app/api/lib/memory/service.ts"),
     "utf8"
   );
   assert.equal(/\?key=\$\{/.test(chatRouteSrc), false, "chat/route.ts must not put API keys in URL query strings");
+  assert.equal(/\?key=\$\{/.test(toolExecSrc), false, "tool-executor.ts must not put API keys in URL query strings");
   assert.equal(/\?key=\$\{/.test(memorySvcSrc), false, "memory/service.ts must not put API keys in URL query strings");
-  assert.ok(chatRouteSrc.includes('"x-goog-api-key": apiKey'));
+  assert.ok(toolExecSrc.includes('"x-goog-api-key": apiKey'));
   assert.ok(memorySvcSrc.includes('"x-goog-api-key": geminiKey'));
 });
 
