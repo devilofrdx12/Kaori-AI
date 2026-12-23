@@ -223,7 +223,8 @@ export default function ActiveChatArea({
   const [streamingText, setStreamingText] = useState("");
   const [streamingThinking, setStreamingThinking] = useState("");
   const [toolInProgress, setToolInProgress] = useState<string | null>(null);
-  const [toolResults, setToolResults] = useState<{ tool: string; result: string; input?: any }[]>([]);
+  const [toolInProgressInput, setToolInProgressInput] = useState<unknown>(undefined);
+  const [toolResults, setToolResults] = useState<{ tool: string; result: string; input?: unknown }[]>([]);
   const [actionProposals, setActionProposals] = useState<(ActionProposal & { chatId: string })[]>([]);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("online");
   const [councilStatus, setCouncilStatus] = useState<CouncilStatus>(null);
@@ -240,6 +241,7 @@ export default function ActiveChatArea({
     setStreamingText("");
     setStreamingThinking("");
     setToolInProgress(null);
+    setToolInProgressInput(undefined);
     setToolResults([]);
     setActionProposals([]);
     setCouncilStatus(null);
@@ -323,6 +325,7 @@ export default function ActiveChatArea({
         fullText += chunk;
         setStreamingText(fullText);
         setToolInProgress(null);
+        setToolInProgressInput(undefined);
       },
       onThinking: (chunk: string) => {
         if (isStale()) return;
@@ -332,10 +335,12 @@ export default function ActiveChatArea({
       onToolStart: (tool: string) => {
         if (isStale()) return;
         setToolInProgress(tool);
+        setToolInProgressInput(undefined);
       },
-      onToolExecuting: (tool: string) => {
+      onToolExecuting: (tool: string, input?: unknown) => {
         if (isStale()) return;
         setToolInProgress(tool);
+        setToolInProgressInput(input);
       },
       onActionProposal: (action: ActionProposal) => {
         if (isStale()) return;
@@ -350,6 +355,7 @@ export default function ActiveChatArea({
         collectedToolResults.push({ toolName: tool, result, input });
         setToolResults((prev) => [...prev, { tool, result, input }]);
         setToolInProgress(null);
+        setToolInProgressInput(undefined);
       },
       onCouncilStatus: (status: NonNullable<CouncilStatus>) => {
         if (isStale()) return;
@@ -481,6 +487,7 @@ export default function ActiveChatArea({
     setStreamingText("");
     setStreamingThinking("");
     setToolInProgress(null);
+    setToolInProgressInput(undefined);
     setToolResults([]);
     setActionProposals([]);
     setCouncilStatus(null);
@@ -624,6 +631,7 @@ export default function ActiveChatArea({
     setStreamingText("");
     setStreamingThinking("");
     setToolInProgress(null);
+    setToolInProgressInput(undefined);
     setToolResults([]);
     setActionProposals([]);
     setCouncilStatus(null);
@@ -723,6 +731,7 @@ export default function ActiveChatArea({
         messages={activeChat.messages}
         typing={typing}
         toolInProgress={toolInProgress}
+        toolInProgressInput={toolInProgressInput}
         toolResults={toolResults}
         connectionStatus={connectionStatus}
         onEditSubmit={stableOnEditSubmit}
