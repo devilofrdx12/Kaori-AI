@@ -151,7 +151,16 @@ async function main() {
         : input instanceof URL
           ? input.toString()
           : input.url;
-    if (reqUrl.includes("generativelanguage.googleapis.com")) {
+    let isGoogleEmbeddingUrl = false;
+    try {
+      const parsed = new URL(reqUrl);
+      isGoogleEmbeddingUrl =
+        parsed.protocol === "https:" &&
+        parsed.hostname === "generativelanguage.googleapis.com";
+    } catch {
+      isGoogleEmbeddingUrl = false;
+    }
+    if (isGoogleEmbeddingUrl) {
       return new Response(
         JSON.stringify({ embedding: { values: [0.25, 0.5, 0.75] } }),
         { status: 200, headers: { "Content-Type": "application/json" } }

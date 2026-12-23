@@ -249,9 +249,18 @@ export async function streamOpenAiCompatible({
   extraBody?: Record<string, unknown>;
   signal?: AbortSignal;
 } = {} as any): Promise<Response> {
-  const shouldOmitImageDetail = omitImageDetail ?? (
-    typeof apiUrl === "string" && apiUrl.includes("generativelanguage.googleapis.com")
-  );
+  let isGoogleApiUrl = false;
+  if (typeof apiUrl === "string") {
+    try {
+      const parsedUrl = new URL(apiUrl);
+      isGoogleApiUrl =
+        parsedUrl.protocol === "https:" &&
+        parsedUrl.hostname === "generativelanguage.googleapis.com";
+    } catch {
+      isGoogleApiUrl = false;
+    }
+  }
+  const shouldOmitImageDetail = omitImageDetail ?? isGoogleApiUrl;
   const openAiMessages = convertMessages(messages, {
     omitImageDetail: shouldOmitImageDetail,
   });

@@ -72,7 +72,7 @@ async function main() {
 
   const db = createClient({ url, authToken });
   const exportedAt = new Date().toISOString();
-  const stamp = exportedAt.replace(/[:.]/g, "-").replace(/Z$/, "Z");
+  const stamp = exportedAt.replace(/[:.]/g, "-");
   const backupDir = path.resolve(process.cwd(), "backups");
   await fs.mkdir(backupDir, { recursive: true });
 
