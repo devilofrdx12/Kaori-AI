@@ -169,7 +169,11 @@ export async function resolveSessionUser(
   }
 
   const now = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
-  if (row.session_user_id !== row.id || Number(row.session_expires_at) < now) {
+  const exp =
+    row.session_expires_at === null || row.session_expires_at === undefined
+      ? Number.NaN
+      : Number(row.session_expires_at);
+  if (row.session_user_id !== row.id || !Number.isFinite(exp) || exp < now) {
     return null;
   }
 

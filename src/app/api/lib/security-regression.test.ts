@@ -637,6 +637,30 @@ test("SEC-REGRESSION #3: auth-utils uses SameSite=Lax cookies and strictly requi
   // Expired session
   assert.equal(await resolveSessionUser(valid, { ...deps, nowSec: () => 3000 }), null);
 
+  // Null / undefined / non-finite expiry must fail closed even when nowSec is 0
+  assert.equal(
+    await resolveSessionUser(valid, {
+      ...deps,
+      nowSec: () => 0,
+      findSessionUserWithToken: async () => ({
+        ...mockSessionRow,
+        session_expires_at: null as unknown as number,
+      }),
+    }),
+    null
+  );
+  assert.equal(
+    await resolveSessionUser(valid, {
+      ...deps,
+      nowSec: () => 0,
+      findSessionUserWithToken: async () => ({
+        ...mockSessionRow,
+        session_expires_at: undefined as unknown as number,
+      }),
+    }),
+    null
+  );
+
   // Session belonging to a different user
   assert.equal(
     await resolveSessionUser(valid, {
