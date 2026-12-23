@@ -344,6 +344,11 @@ export async function executeToolCall(
   }
 }
 
+export interface ToolUsageDelta {
+  outputCharsDelta: number;
+  costUsdDelta: number;
+}
+
 export async function executeAuthorizedToolBatch({
   toolUseBlocks,
   userId,
@@ -353,6 +358,7 @@ export async function executeAuthorizedToolBatch({
   cookieHeader,
   activeModel,
   emitEvent,
+  onUsageDelta,
 }: {
   toolUseBlocks: ToolUseBlock[];
   userId: string;
@@ -362,6 +368,7 @@ export async function executeAuthorizedToolBatch({
   cookieHeader?: string;
   activeModel: string;
   emitEvent: (payload: Record<string, unknown>) => void;
+  onUsageDelta?: (delta: ToolUsageDelta) => void;
 }): Promise<{
   toolResults: KaoriContentBlock[];
   outputCharsDelta: number;
@@ -447,11 +454,16 @@ export async function executeAuthorizedToolBatch({
           activeModel,
         });
         if (tool.name === "analyze_pdf_visuals") {
-          outputCharsDelta += result.length;
-          costUsdDelta += estimateChatCostUsd(
-            resolvePdfVisionModel(activeModel),
-            result.length
-          );
+          const delta: ToolUsageDelta = {
+            outputCharsDelta: result.length,
+            costUsdDelta: estimateChatCostUsd(
+              resolvePdfVisionModel(activeModel),
+              result.length
+            ),
+          };
+          outputCharsDelta += delta.outputCharsDelta;
+          costUsdDelta += delta.costUsdDelta;
+          onUsageDelta?.(delta);
         }
         const resultScan = scanText(result, "tool_result");
 

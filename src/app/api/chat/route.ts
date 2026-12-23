@@ -315,13 +315,15 @@ export async function POST(req: NextRequest) {
                 emitCouncilStatus: (payload) => {
                   controller.enqueue(encodeSseEvent(encoder, { type: "council_status", ...payload }));
                 },
+                onUsageDelta: (delta) => {
+                  totalOutputChars += delta.outputCharsDelta;
+                  totalThinkingChars += delta.thinkingCharsDelta;
+                  councilEstimatedCostUsd += delta.estimatedCostUsdDelta;
+                },
               });
               currentMessages.splice(0, currentMessages.length, ...council.councilMessages);
               councilSynthesisModel = council.synthesisModel;
               councilFallbackModel = council.fallbackModel;
-              totalOutputChars += council.outputCharsDelta;
-              totalThinkingChars += council.thinkingCharsDelta;
-              councilEstimatedCostUsd += council.estimatedCostUsdDelta;
             }
 
             try {
@@ -409,7 +411,7 @@ export async function POST(req: NextRequest) {
               });
 
               // Execute tools and add results
-              const { toolResults, outputCharsDelta, costUsdDelta } = await executeAuthorizedToolBatch({
+              const { toolResults } = await executeAuthorizedToolBatch({
                 toolUseBlocks,
                 userId: user.id,
                 validatedMessage,
@@ -418,9 +420,11 @@ export async function POST(req: NextRequest) {
                 cookieHeader: req.headers.get("cookie") || undefined,
                 activeModel,
                 emitEvent: (payload) => controller.enqueue(encodeSseEvent(encoder, payload)),
+                onUsageDelta: (delta) => {
+                  totalOutputChars += delta.outputCharsDelta;
+                  completedRoundsCostUsd += delta.costUsdDelta;
+                },
               });
-              totalOutputChars += outputCharsDelta;
-              completedRoundsCostUsd += costUsdDelta;
 
               currentMessages.push({ role: "user", content: toolResults });
               await persistToolResultsTurn({

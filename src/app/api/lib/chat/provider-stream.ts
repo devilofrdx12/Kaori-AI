@@ -140,21 +140,31 @@ export async function readProviderStreamResult(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      processLine(line);
+  let streamFinished = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        streamFinished = true;
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        processLine(line);
+      }
     }
-  }
 
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const trailingLine of buffer.split("\n")) {
-      processLine(trailingLine);
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const trailingLine of buffer.split("\n")) {
+        processLine(trailingLine);
+      }
+    }
+  } finally {
+    if (!streamFinished) {
+      void reader.cancel().catch(() => {});
     }
   }
 
@@ -289,23 +299,33 @@ export async function consumeProviderStream({
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+  let streamFinished = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        streamFinished = true;
+        break;
+      }
 
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
 
-    for (const line of lines) {
-      processSseLine(line);
+      for (const line of lines) {
+        processSseLine(line);
+      }
     }
-  }
 
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const trailingLine of buffer.split("\n")) {
-      processSseLine(trailingLine);
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const trailingLine of buffer.split("\n")) {
+        processSseLine(trailingLine);
+      }
+    }
+  } finally {
+    if (!streamFinished) {
+      void reader.cancel().catch(() => {});
     }
   }
 

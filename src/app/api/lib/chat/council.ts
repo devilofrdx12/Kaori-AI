@@ -11,6 +11,12 @@ type CouncilParticipant = {
   role: CouncilRole;
 };
 
+export interface ModelCouncilUsageDelta {
+  outputCharsDelta: number;
+  thinkingCharsDelta: number;
+  estimatedCostUsdDelta: number;
+}
+
 export interface ModelCouncilResult {
   councilMessages: KaoriMessage[];
   synthesisModel: string;
@@ -28,6 +34,7 @@ export async function prepareModelCouncil({
   reserveSpendOnce,
   attemptStream,
   emitCouncilStatus,
+  onUsageDelta,
 }: {
   userId: string;
   resolvedModel: string;
@@ -36,6 +43,7 @@ export async function prepareModelCouncil({
   reserveSpendOnce: () => Promise<void>;
   attemptStream: (model: string, streamMessages?: KaoriMessage[]) => Promise<Response>;
   emitCouncilStatus: (payload: Record<string, unknown>) => void;
+  onUsageDelta?: (delta: ModelCouncilUsageDelta) => void;
 }): Promise<ModelCouncilResult> {
   const promptRefiner: CouncilParticipant = {
     model: "openai/gpt-oss-120b",
@@ -70,6 +78,13 @@ export async function prepareModelCouncil({
   let outputCharsDelta = 0;
   let thinkingCharsDelta = 0;
   let estimatedCostUsdDelta = 0;
+
+  const recordUsage = (delta: ModelCouncilUsageDelta) => {
+    outputCharsDelta += delta.outputCharsDelta;
+    thinkingCharsDelta += delta.thinkingCharsDelta;
+    estimatedCostUsdDelta += delta.estimatedCostUsdDelta;
+    onUsageDelta?.(delta);
+  };
 
   emitCouncilStatus({
     phase: "refine",
@@ -123,12 +138,14 @@ export async function prepareModelCouncil({
   const refinementResult = await readProviderStreamResult(refinementResponse);
   const refinedPrompt = refinementResult.text.trim();
   if (!refinedPrompt) throw new Error("GPT-OSS could not refine this prompt. Please retry.");
-  outputCharsDelta += refinedPrompt.length;
-  thinkingCharsDelta += refinementResult.thinkingChars;
-  estimatedCostUsdDelta += estimateChatCostUsd(
-    promptRefiner.model,
-    refinedPrompt.length + refinementResult.thinkingChars
-  );
+  recordUsage({
+    outputCharsDelta: refinedPrompt.length,
+    thinkingCharsDelta: refinementResult.thinkingChars,
+    estimatedCostUsdDelta: estimateChatCostUsd(
+      promptRefiner.model,
+      refinedPrompt.length + refinementResult.thinkingChars
+    ),
+  });
 
   emitCouncilStatus({
     phase: "refine",
@@ -177,12 +194,14 @@ export async function prepareModelCouncil({
       const draftResult = await readProviderStreamResult(response);
       const text = draftResult.text;
       if (!text) throw new Error("The model returned an empty answer");
-      outputCharsDelta += text.length;
-      thinkingCharsDelta += draftResult.thinkingChars;
-      estimatedCostUsdDelta += estimateChatCostUsd(
-        participant.model,
-        text.length + draftResult.thinkingChars
-      );
+      recordUsage({
+        outputCharsDelta: text.length,
+        thinkingCharsDelta: draftResult.thinkingChars,
+        estimatedCostUsdDelta: estimateChatCostUsd(
+          participant.model,
+          text.length + draftResult.thinkingChars
+        ),
+      });
       emitCouncilStatus({
         phase: "consulting",
         model: participant.model,
@@ -275,12 +294,14 @@ export async function prepareModelCouncil({
       const reviewMatch = text.match(/<peer_review>\s*([\s\S]*?)\s*<\/peer_review>/i);
       const reasoningSummary = summaryMatch?.[1]?.trim().slice(0, 1200);
       const reviewNote = (reviewMatch?.[1]?.trim() || text.replace(/<\/?(?:reasoning_summary|peer_review)>/gi, "").trim()).slice(0, 3000);
-      outputCharsDelta += text.length;
-      thinkingCharsDelta += reviewResult.thinkingChars;
-      estimatedCostUsdDelta += estimateChatCostUsd(
-        reviewer.model,
-        text.length + reviewResult.thinkingChars
-      );
+      recordUsage({
+        outputCharsDelta: text.length,
+        thinkingCharsDelta: reviewResult.thinkingChars,
+        estimatedCostUsdDelta: estimateChatCostUsd(
+          reviewer.model,
+          text.length + reviewResult.thinkingChars
+        ),
+      });
       emitCouncilStatus({
         phase: "review",
         model: reviewer.model,

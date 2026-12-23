@@ -8,6 +8,7 @@ import { POST } from "../../chat/route";
 import { ACCESS_COOKIE, issueAccessToken } from "../auth-utils";
 import { decryptContent, encryptContent } from "../crypto";
 import { resetDbClient } from "../db/client";
+import { consumeProviderStream } from "./provider-stream";
 
 const REPO_ROOT = path.resolve(process.cwd());
 const CHAT_ID = "11111111-1111-4111-8111-111111111111";
@@ -886,4 +887,72 @@ test("POST /api/chat settles partial spend (refund < reserve) when error happens
       assert.ok(refundUsd > 0 && refundUsd < 0.1, `Expected partial refund in (0, 0.1), got ${refundUsd}`);
     }
   );
+});
+
+test("POST /api/chat retains partial council spend when fewer than two participants respond after refinement", async () => {
+  await withChatHarness(
+    {
+      onExternalFetch: (url) => {
+        if (hasHttpsHost(url, "api.groq.com")) {
+          return makeOpenAiSseResponse([
+            { choices: [{ delta: { content: "Refined prompt text" } }] },
+            { choices: [{ delta: {}, finish_reason: "stop" }] },
+          ]);
+        }
+        if (hasHttpsHost(url, "generativelanguage.googleapis.com")) {
+          return makeOpenAiSseResponse([
+            { choices: [{ delta: { content: "Gemini completed draft." } }] },
+            { choices: [{ delta: {}, finish_reason: "stop" }] },
+          ]);
+        }
+        if (hasHttpsHost(url, "integrate.api.nvidia.com")) {
+          return new Response(JSON.stringify({ error: { message: "503 Service Unavailable" } }), { status: 503 });
+        }
+        return null;
+      },
+    },
+    async ({ makeReq, sqlLog }) => {
+      const resp = await POST(makeReq({
+        chatId: CHAT_ID,
+        message: "Compare options",
+        model: "gemini-4-hydrogen",
+        featureMode: "council",
+      }));
+      const events = await readSseEvents(resp);
+      assert.equal(events[events.length - 1].type, "error");
+      const refundCall = sqlLog.find((s) => /daily_spend_usd = MAX\(0, daily_spend_usd -/i.test(s.sql));
+      assert.ok(refundCall, "Expected partial refund UPDATE on failed council");
+      const refundUsd = Number(refundCall.args[0]);
+      assert.ok(refundUsd > 0 && refundUsd < 0.3, `Expected partial council refund in (0, 0.3), got ${refundUsd}`);
+    }
+  );
+});
+
+test("consumeProviderStream cancels upstream reader when SSE error arrives mid-stream", async () => {
+  let cancelled = false;
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "error", error: "boom" })}\n\n`));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const resp = new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
+  await assert.rejects(
+    () =>
+      consumeProviderStream({
+        response: resp,
+        forceAnswer: false,
+        emitText: () => {},
+        emitThinking: () => {},
+        emitToolUseStart: () => {},
+      }),
+    /boom/
+  );
+  assert.equal(cancelled, true, "Expected upstream reader to be cancelled on mid-stream error");
 });
