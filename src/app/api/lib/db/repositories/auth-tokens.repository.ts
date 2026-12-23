@@ -1,3 +1,4 @@
+import type { Client } from "@tursodatabase/serverless/compat";
 import { logger } from "../../logger";
 import { getDb, getOne, run } from "../client";
 
@@ -107,11 +108,12 @@ export async function rotateRefreshTokenAtomic(params: {
   nowSec?: number;
   graceWindowSec?: number;
   refreshTtlSec?: number;
+  client?: Pick<Client, "batch">;
 }): Promise<boolean> {
   const now = params.nowSec ?? Math.floor(Date.now() / 1000);
   const graceWindow = params.graceWindowSec ?? REFRESH_GRACE_WINDOW_SEC;
   const refreshTtl = params.refreshTtlSec ?? DEFAULT_REFRESH_TTL_SEC;
-  const db = await getDb();
+  const db = params.client ?? (await getDb());
 
   const results = await db.batch(
     [

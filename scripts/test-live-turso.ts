@@ -14,7 +14,6 @@ import { randomUUID } from "node:crypto";
 import { createClient, type Client } from "@tursodatabase/serverless/compat";
 import {
   DEFAULT_REFRESH_TTL_SEC,
-  REFRESH_GRACE_WINDOW_SEC,
   deleteConversation,
   deleteProject,
   deleteUserAccount,
@@ -32,12 +31,14 @@ import {
   deleteRefreshToken,
   consumeRefreshToken,
 } from "../src/app/api/lib/db";
+import { resetDbClient } from "../src/app/api/lib/db/client";
 import {
   REFRESH_TTL,
   getClientIp,
   hashRefreshToken,
   issueAccessToken,
   issueRefreshToken,
+  resolveSessionUser,
 } from "../src/app/api/lib/auth-utils";
 import { encryptContent } from "../src/app/api/lib/crypto";
 import { importStructuredMemories } from "../src/app/api/lib/memory/service";
@@ -355,31 +356,6 @@ async function main() {
     const client1 = createClient({ url, authToken });
     const client2 = createClient({ url, authToken });
     try {
-      const rotateOn = async (client: Client, params: Parameters<typeof rotateRefreshTokenAtomic>[0]) => {
-        const now = params.nowSec ?? baseNow;
-        const results = await client.batch(
-          [
-            {
-              sql: "INSERT OR IGNORE INTO refresh_token_rotations (old_token_hash, user_id, new_session_id, rotated_at, grace_expires_at) SELECT token_hash, user_id, ?, ?, ? FROM refresh_tokens WHERE id = ? AND token_hash = ?",
-              args: [params.newToken.id, now, now + REFRESH_GRACE_WINDOW_SEC, params.oldTokenId, params.oldTokenHash],
-            },
-            {
-              sql: "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, user_agent, ip) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM refresh_token_rotations WHERE old_token_hash = ? AND new_session_id = ?)",
-              args: [params.newToken.id, params.newToken.user_id, params.newToken.token_hash, params.newToken.expires_at, params.newToken.user_agent || null, params.newToken.ip || null, params.oldTokenHash, params.newToken.id],
-            },
-            {
-              sql: "DELETE FROM refresh_tokens WHERE id = ? AND EXISTS (SELECT 1 FROM refresh_token_rotations WHERE old_token_hash = ? AND new_session_id = ?)",
-              args: [params.oldTokenId, params.oldTokenHash, params.newToken.id],
-            },
-            {
-              sql: "DELETE FROM refresh_token_rotations WHERE grace_expires_at < ?",
-              args: [now - DEFAULT_REFRESH_TTL_SEC],
-            },
-          ],
-          "write"
-        );
-        return Number(results[1]?.rowsAffected ?? 0) === 1;
-      };
       const makeDeps = (client: Client, nowVal: number, state: { cleared: number; set: number }) => ({
         getRefreshTokenCookie: async () => oldTokC.raw,
         hashRefreshToken,
@@ -394,7 +370,8 @@ async function main() {
         deleteUserRefreshTokens,
         consumeRefreshToken,
         insertRefreshToken,
-        rotateRefreshTokenAtomic: (p: Parameters<typeof rotateRefreshTokenAtomic>[0]) => rotateOn(client, p),
+        rotateRefreshTokenAtomic: (p: Parameters<typeof rotateRefreshTokenAtomic>[0]) =>
+          rotateRefreshTokenAtomic({ ...p, client }),
         findUserById,
         nowSec: () => nowVal,
       });
@@ -440,6 +417,50 @@ async function main() {
       client1.close();
       client2.close();
     }
+
+    // 9b. #2 resolveSessionUser live JOIN tests (all 7 required paths)
+    const activeSidB = `${prefix}-sess-b-live`;
+    const expiredSidB = `${prefix}-sess-b-exp`;
+    const revokedSidB = `${prefix}-sess-b-revoked`;
+    const activeSidA = `${prefix}-sess-a-live`;
+    await db.batch(
+      [
+        { sql: "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)", args: [activeSidB, uB.uid, `${prefix}-sh-b`, baseNow + 3600] },
+        { sql: "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)", args: [expiredSidB, uB.uid, `${prefix}-sh-b-exp`, baseNow - 10] },
+        { sql: "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)", args: [activeSidA, uA.uid, `${prefix}-sh-a`, baseNow + 3600] },
+      ],
+      "write"
+    );
+
+    const validJwtB = issueAccessToken(uB.uid, uB.email, activeSidB, 1);
+    const resolvedB = await resolveSessionUser(validJwtB);
+    assert.deepEqual(resolvedB, { id: uB.uid, name: "Test b", email: uB.email, is_pro: false });
+    assert.equal("password_hash" in (resolvedB as Record<string, unknown>), false);
+
+    assert.equal(await resolveSessionUser(issueAccessToken(uB.uid, uB.email, revokedSidB, 1)), null);
+    assert.equal(await resolveSessionUser(issueAccessToken(uB.uid, uB.email, expiredSidB, 1)), null);
+    assert.equal(await resolveSessionUser(issueAccessToken(uB.uid, uB.email, activeSidB, 999)), null);
+    assert.equal(await resolveSessionUser(issueAccessToken(uB.uid, uB.email, activeSidA, 1)), null);
+
+    // Deleted user
+    const ghostUser = await seedUser(db, `${prefix}-user-ghost`, "ghost", createdUserIds);
+    const ghostSid = `${prefix}-sess-ghost`;
+    await insertRefreshToken({ id: ghostSid, user_id: ghostUser.uid, token_hash: `${prefix}-sh-ghost`, expires_at: baseNow + 3600 });
+    const ghostJwt = issueAccessToken(ghostUser.uid, ghostUser.email, ghostSid, 1);
+    await deleteUserAccount(ghostUser.uid);
+    assert.equal(await resolveSessionUser(ghostJwt), null);
+
+    // DB failure path: real client pointed at unreachable port must reject (never return null / 401)
+    const savedTursoUrl = process.env.TURSO_DATABASE_URL;
+    try {
+      process.env.TURSO_DATABASE_URL = "http://127.0.0.1:1";
+      resetDbClient();
+      await assert.rejects(() => resolveSessionUser(validJwtB));
+    } finally {
+      process.env.TURSO_DATABASE_URL = savedTursoUrl;
+      resetDbClient();
+    }
+    console.log("[PASS] #2 resolveSessionUser JOIN (valid, revoked, expired, wrong tv, another user's session, deleted user, DB failure)");
 
     await deleteUserRefreshTokens(uB.uid);
     assert.equal(await scalar(db, "SELECT COUNT(*) FROM refresh_tokens WHERE user_id = ?", [uB.uid]), 0);
