@@ -75,7 +75,10 @@
   },
   "overrides": {
     "gh-pages": "npm:noop2@2.0.0",
-    "postcss": "^8.5.23"
+    "postcss": "^8.5.23",
+    "micromark-extension-math": {
+      "katex": "$katex"
+    }
   },
   "allowScripts": {
     "esbuild": true,
